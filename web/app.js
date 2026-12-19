@@ -48,8 +48,10 @@ function when(ts) {
 // ---- state -------------------------------------------------------------------------------
 const MODES = { default: "Ask before acting", acceptEdits: "Accept edits", plan: "Plan only" };
 const WINDOWS = { five_hour: "5-hour", seven_day: "Weekly" };
+const SECTIONS = { chat: { tab: "Chat", list: "Chats", fresh: "New chat", title: "New chat" }, code: { tab: "Coding", list: "Coding sessions", fresh: "New session", title: "New session" } };
 const state = {
   user: null, sessions: [], home: "", limits: null,
+  section: localStorage.getItem("jak-section") === "chat" ? "chat" : "code",  // which list the sidebar shows
   open: null,          // the open session row, or null for one that is not created yet
   newModel: "auto",    // the model a not-yet-created session will use
   messages: new Map(), live: { text: "", thinking: "" }, commands: [],
@@ -57,6 +59,24 @@ const state = {
 };
 const ui = {};         // long-lived elements
 const catalog = () => state.limits?.catalog || [];
+const kindOf = (s) => (s?.kind === "chat" ? "chat" : "code");
+const inChat = () => (state.open ? kindOf(state.open) : state.section) === "chat";
+const defaultModel = (section) => (section === "chat" ? state.chatModel : state.codeModel) || "auto";
+
+// ---- theme: follows the system unless the person picks light or dark ---------------------
+const THEMES = { system: "◐ Auto", light: "☀ Light", dark: "☾ Dark" };
+const theme = () => localStorage.getItem("jak-theme") || "system";
+function setTheme(value) {
+  if (value === "system") localStorage.removeItem("jak-theme"); else localStorage.setItem("jak-theme", value);
+  applyTheme();
+}
+function applyTheme() {
+  const v = theme();
+  if (v === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v;
+  document.querySelectorAll(".theme-btn").forEach((b) => { b.textContent = THEMES[v]; b.title = "Theme: " + { system: "follows your system", light: "light", dark: "dark" }[v] + ". Click to switch."; b.ariaLabel = b.title; });
+}
+const nextTheme = () => setTheme({ system: "light", light: "dark", dark: "system" }[theme()]);
+const themeButton = () => h("button", { class: "btn quiet theme-btn", type: "button", onclick: nextTheme }, THEMES[theme()]);
 const modelName = (v) => (v === "auto" ? "Auto" : catalog().find((m) => m.value === v)?.name || v || "Auto");
 
 // ---- sign-in -----------------------------------------------------------------------------
@@ -149,7 +169,7 @@ function gate() {
     }
     btn.disabled = false; btn.textContent = label;
   }
-  const form = h("form", { onsubmit: submit }, h("div", { class: "brand" }, h("img", { src: "icon.svg", alt: "" }), "JaKelaudi"), lead, nameRow, pwRow, againRow, fileRow, phraseRow, places, byHand, err, btn, swap);
+  const form = h("form", { onsubmit: submit }, h("div", { class: "brand" }, h("img", { src: "icon.svg", alt: "" }), "JaKelaudi"), lead, nameRow, pwRow, againRow, fileRow, phraseRow, places, byHand, err, btn, swap, themeButton());
   $app.replaceChildren(h("main", { class: "gate" }, form));
   name.focus();
 }
@@ -200,7 +220,7 @@ function onEvent(e) {
 
 // ---- frame -------------------------------------------------------------------------------
 function build() {
-  ui.lists = h("nav", { class: "lists", "aria-label": "Sessions" });
+  ui.lists = h("nav", { class: "lists", "aria-label": "Conversations" });
   ui.limits = h("div", { class: "limits" });
   ui.offline = h("div", { class: "banner", hidden: true }, "Connection lost. Reconnecting…");
   ui.banner = h("div", { class: "banner", hidden: true });
@@ -213,9 +233,10 @@ function build() {
     h("aside", { class: "side" },
       h("div", { class: "side-top" },
         h("div", { class: "brand" }, h("img", { src: "icon.svg", alt: "" }), "JaKelaudi"),
-        h("button", { class: "btn", onclick: fresh }, "New session")),
+        ui.tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Section" }),
+        ui.fresh = h("button", { class: "btn fresh", onclick: fresh })),
       ui.lists, ui.limits,
-      h("div", { class: "who" }, h("span", {}, state.user.name),
+      h("div", { class: "who" }, h("span", {}, state.user.name), themeButton(),
         state.user.role === "owner" && h("button", { class: "btn quiet", onclick: openSettings }, "Settings"),
         h("button", { class: "btn quiet", onclick: async () => { await post("/logout"); state.user = null; location.hash = ""; boot(); } }, "Sign out"))),
     h("button", { class: "shade", "aria-label": "Close menu", onclick: () => ui.shell.classList.remove("open") }),
@@ -228,17 +249,35 @@ function build() {
 
 async function loadSessions() {
   const r = await get("/sessions");
-  state.sessions = r.sessions; state.home = r.home; state.codeModel = state.newModel = r.code_model;
+  state.sessions = r.sessions; state.home = r.home; state.codeModel = r.code_model; state.chatModel = r.chat_model;
+  if (!state.open) state.newModel = defaultModel(state.section);
   drawLists();
 }
 
+function showSection(section) {
+  if (state.section !== section) { state.section = section; localStorage.setItem("jak-section", section); }
+  if (!ui.tabs) return;
+  ui.tabs.replaceChildren(...Object.entries(SECTIONS).map(([k, v]) => {
+    const busy = state.sessions.some((s) => kindOf(s) === k && s.status === "waiting");
+    return h("button", { role: "tab", "aria-selected": String(k === section), onclick: () => pickSection(k) }, v.tab, busy && h("span", { class: "dot waiting", title: "Something waits for you here" }));
+  }));
+  ui.fresh.textContent = SECTIONS[section].fresh;
+}
+// A tab shows its list; with nothing of that kind open, the page offers a new one there.
+function pickSection(section) {
+  if (section === state.section) return;
+  showSection(section);
+  if (state.open) drawLists(); else route();
+}
+
 function drawLists() {
-  const rows = [...state.sessions].sort((a, b) => b.updated - a.updated);
-  ui.lists.replaceChildren(h("h2", {}, "Sessions"), ...(rows.length ? rows.map((s) =>
+  showSection(state.section);
+  const rows = state.sessions.filter((s) => kindOf(s) === state.section).sort((a, b) => b.updated - a.updated);
+  ui.lists.replaceChildren(h("h2", {}, SECTIONS[state.section].list), ...(rows.length ? rows.map((s) =>
     h("button", { class: "item", "aria-current": String(s.id === state.open?.id), onclick: () => { location.hash = s.id; ui.shell.classList.remove("open"); } },
       h("span", { class: "dot " + s.status, title: { running: "Working", waiting: "Waiting for you", idle: "Idle" }[s.status] }),
       h("span", { class: "txt" }, h("span", { class: "name", dir: "auto" }, s.title || "Untitled"),
-        h("span", { class: "sub" }, s.status === "waiting" ? "Waiting for your approval" : base(s.cwd)))))
+        h("span", { class: "sub" }, s.status === "waiting" ? "Waiting for your approval" : kindOf(s) === "chat" ? when(s.updated) : base(s.cwd)))))
     : [h("p", { class: "none" }, "None yet")]));
 }
 
@@ -276,6 +315,7 @@ async function route() {
   const id = location.hash.slice(1);
   state.messages = new Map(); state.live = { text: "", thinking: "" }; state.commands = []; state.choosing = false;
   state.open = state.sessions.find((s) => s.id === id) || null;
+  if (state.open) showSection(kindOf(state.open)); else state.newModel = defaultModel(state.section);
   ui.col.replaceChildren();
   drawLists(); drawHead(); drawFoot(true); drawLive(); drawEmpty();
   if (state.open) { await loadMessages(); ui.scroll.scrollTop = ui.scroll.scrollHeight; }
@@ -302,19 +342,22 @@ function drawHead() {
   };
   ui.head.replaceChildren(...[
     h("button", { class: "btn quiet menu-btn", onclick: () => ui.shell.classList.add("open") }, "Menu"),
-    h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || "New session"), s?.cwd && h("div", { class: "path", title: s.cwd }, s.cwd)),
-    s && pick(MODES, s.mode, "mode", "Permissions"),
-    s && h("button", { class: "btn quiet", onclick: async () => { const t = prompt("Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, "Rename"),
+    h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || SECTIONS[state.section].title), s?.cwd && !inChat() && h("div", { class: "path", title: s.cwd }, s.cwd)),
+    s && !inChat() && pick(MODES, s.mode, "mode", "Permissions"),
+    s && h("button", { class: "btn quiet", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, "Rename"),
     s && h("button", { class: "btn quiet danger", onclick: async () => {
-      if (confirm("Delete this session? The conversation and its attachments are removed. Files in the project folder stay.")) await api("DELETE", "/sessions/" + s.id);
+      if (confirm(inChat() ? "Delete this chat and its attachments?" : "Delete this session? The conversation and its attachments are removed. Files in the project folder stay.")) await api("DELETE", "/sessions/" + s.id);
     } }, "Delete"),
   ].filter(Boolean));
 }
 
 function drawEmpty() {
   if (state.open || state.messages.size) return;
-  ui.col.replaceChildren(h("div", { class: "empty" }, h("h2", {}, "What should Claude work on?"),
-    h("p", {}, "Claude Code works in the folder below, and asks you before it changes files or runs commands.")));
+  ui.col.replaceChildren(inChat()
+    ? h("div", { class: "empty" }, h("h2", {}, `How can I help, ${state.user.name}?`),
+      h("p", {}, "Ask anything, or attach pictures and documents to talk about them. Claude can search the web; it doesn’t change any files."))
+    : h("div", { class: "empty" }, h("h2", {}, "What should Claude work on?"),
+      h("p", {}, "Claude Code works in the folder below, and asks you before it changes files or runs commands.")));
 }
 
 // ---- transcript --------------------------------------------------------------------------
@@ -446,25 +489,25 @@ function drawLive() {
 }
 
 // ---- composer ----------------------------------------------------------------------------
-const footKey = () => state.open?.id || "new";
+const footKey = () => state.open?.id || "new-" + state.section;
 function drawFoot(rebuild) {
   const key = footKey(), busy = state.open && state.open.status !== "idle";
   if (rebuild || ui.footKey !== key) {
     ui.footKey = key;
-    ui.input = h("textarea", { rows: 2, dir: "auto", placeholder: "Tell Claude what to do. Type / for commands.", "aria-label": "Message", value: state.drafts[key] || "",
+    ui.input = h("textarea", { rows: 2, dir: "auto", placeholder: inChat() ? "Message Claude" : "Tell Claude what to do. Type / for commands.", "aria-label": "Message", value: state.drafts[key] || "",
       oninput: () => { state.drafts[key] = ui.input.value; size(); drawCommands(); drawFoot(); }, onkeydown: onKey,
       onpaste: (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } } });
     ui.hint = h("span", { class: "hint" });
     ui.stop = h("button", { class: "btn", onclick: () => post(`/sessions/${state.open.id}/stop`).catch((x) => fail(x)) }, "Stop");
     ui.send = h("button", { class: "btn primary", onclick: send }, "Send");
     const chooser = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { addFiles(chooser.files); chooser.value = ""; } });
-    ui.improve = h("button", { class: "btn quiet", title: "Rewrite this as a clearer prompt. You can check it before sending.", onclick: improve }, "Improve");
+    ui.improve = h("button", { class: "btn quiet", title: inChat() ? "Rewrite this message more clearly. You can check it before sending." : "Rewrite this as a clearer prompt. You can check it before sending.", onclick: improve }, "Improve");
     ui.undo = h("button", { class: "btn quiet", onclick: () => { setText(state.before[key]); delete state.before[key]; drawFoot(); } }, "Use my words");
     ui.model = h("button", { class: "btn quiet", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleModels });
     ui.models = h("div", { class: "cmds models", role: "menu", hidden: true });
     ui.cmds = h("div", { class: "cmds", role: "listbox", hidden: true });
     ui.files = h("div", { class: "files" });
-    ui.setup = !state.open && setupRow();
+    ui.setup = !state.open && !inChat() && setupRow();
     ui.foot.replaceChildren(...[ui.setup, h("div", { class: "box" }, ui.cmds, ui.models, ui.files, ui.input,
       h("div", { class: "acts" }, h("button", { class: "btn quiet", title: "Add images or documents. You can also paste or drop them here.", onclick: () => chooser.click() }, "Attach"), chooser, ui.improve, ui.undo, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
     size(); drawModel(); drawFiles();
@@ -475,7 +518,7 @@ function drawFoot(rebuild) {
   ui.stop.hidden = !busy;
   ui.improve.hidden = key in state.before;
   ui.undo.hidden = !(key in state.before) || !!ui.improving;
-  ui.improve.disabled = !text || text.startsWith("/");
+  ui.improve.disabled = !text || (!inChat() && text.startsWith("/"));
   ui.send.disabled = !!(ui.sending || ui.improving) || files.some((f) => !f.id) || (!text && !files.length);
 }
 
@@ -571,7 +614,7 @@ async function improve() {
   state.before[key] = own; ui.improving = true; box.readOnly = true; drawFoot();
   let text = "";
   try {
-    const r = await api("POST", "/improve", { text: own, session: state.open?.id ?? null });
+    const r = await api("POST", "/improve", { text: own, session: state.open?.id ?? null, kind: inChat() ? "chat" : "code" });
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     for (let x; !(x = await reader.read()).done;) { text += x.value; state.drafts[key] = box.value = text; if (box === ui.input) size(); }
     if (!text.trim()) throw new Error("The helper sent back nothing.");
@@ -604,10 +647,10 @@ async function send() {
   try {
     let s = state.open;
     if (!s) {
-      s = await post("/sessions", { model: state.newModel, ...readSetup(ui.setup) });
+      const kind = state.section;
+      s = await post("/sessions", { kind, model: state.newModel, ...(kind === "code" ? readSetup(ui.setup) : {}) });
       // The message moves to the new session's box until it is accepted.
       for (const part of ["drafts", "files", "before"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
-      state.newModel = state.codeModel;
       await openNew(s);
     }
     await post(`/sessions/${s.id}/messages`, { text, files: files.map((f) => f.id) });
@@ -636,7 +679,7 @@ function onKey(e) {
 }
 
 function drawCommands() {
-  const m = /^\/([\w:-]*)$/.exec(ui.input.value);
+  const m = !inChat() && /^\/([\w:-]*)$/.exec(ui.input.value);
   const hits = m ? state.commands.filter((c) => c.name.toLowerCase().includes(m[1].toLowerCase())).slice(0, 40) : [];
   ui.cmds.hidden = !hits.length;
   ui.cmds.replaceChildren(...hits.map((c, i) => h("button", { role: "option", "aria-selected": String(i === 0), onclick: () => { ui.input.value = `/${c.name} `; ui.cmds.hidden = true; ui.input.focus(); } }, h("b", {}, "/" + c.name), h("span", {}, c.description))));
@@ -679,14 +722,14 @@ async function openSettings() {
   }
   function sync() { const r = val("helper_provider") === "openrouter"; viaRouter.hidden = !r; viaClaude.hidden = r; if (r) loadModels(); }
   async function save() {
-    const body = Object.fromEntries(["helper_provider", "helper_claude_model", "openrouter_endpoint", "openrouter_model", "code_model"].map((k) => [k, val(k)]));
+    const body = Object.fromEntries(["helper_provider", "helper_claude_model", "openrouter_endpoint", "openrouter_model", "code_model", "chat_model"].map((k) => [k, val(k)]));
     if (val("openrouter_key")) body.openrouter_key = val("openrouter_key");
     Object.assign(s, await api("PUT", "/settings", body).then((r) => r.json()));
-    state.codeModel = state.newModel = body.code_model; drawModel(); sync();
+    state.codeModel = body.code_model; state.chatModel = body.chat_model; if (!state.open) state.newModel = defaultModel(state.section); drawModel(); sync();
   }
   const act = (fn) => async (e) => { const b = e.target; b.disabled = true; note.className = "hint grow"; note.textContent = ""; try { note.textContent = (await fn()) || ""; } catch (x) { note.className = "error grow"; note.textContent = x.message; } b.disabled = false; };
   const d = dialog(h("h2", {}, "Settings"),
-    h("section", {}, h("h3", {}, "Coding"), choose("Model for new sessions", "code_model", { auto: "Auto", ...claude })),
+    h("section", {}, h("h3", {}, "Models"), h("div", { class: "two" }, choose("For new chats", "chat_model", { auto: "Auto", ...claude }), choose("For new coding sessions", "code_model", { auto: "Auto", ...claude }))),
     h("section", {}, h("h3", {}, "Helper"), h("p", { class: "hint" }, "A light model that picks the model in Auto and rewrites your text when you press Improve."),
       choose("Provider", "helper_provider", { claude: "Claude", openrouter: "OpenRouter or compatible" }), viaClaude, viaRouter),
     h("section", {}, h("h3", {}, "Accounts"), h("p", { class: "hint" }, "Names, SSH keys and limits are set on the server, in ", h("code", {}, s.accounts_file), "."),
@@ -695,4 +738,5 @@ async function openSettings() {
   sync();
 }
 
+applyTheme();
 boot();

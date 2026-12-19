@@ -1,7 +1,7 @@
 # JaKelaudi
 
-A web interface in front of Claude Code: coding sessions in the browser, with attachments, a model chosen for each
-message, and a limit on how much of the Claude plan each account may use.
+A web interface in front of Claude Code: chats and coding sessions in the browser, with attachments, a model chosen
+for each message, and a limit on how much of the Claude plan each account may use.
 
 It runs at https://jakelaudi.mymentora.org as the system user `claude`, which has no root rights.
 
@@ -34,6 +34,15 @@ them, in case the account comes back.
 People sign in with their name, a password and their SSH key. They choose the password at their first sign-in. The
 browser signs a one-time text with the key; the key and its passphrase stay on the person's device. Keys a browser
 can't open (ECDSA, hardware keys, old PEM files) work through "Sign with a command".
+
+## Chat and Coding
+
+The sidebar has two tabs. **Chat** is an ordinary conversation with Claude: no project folder and no approvals. A chat
+can read its own attachments and search the web, nothing else; it can't run commands or change files. **Coding** is a
+Claude Code session in a project folder, with every tool, and asks before it acts. Both count toward the same limits.
+
+The page is navy blue, in a light and a dark mode. It follows the device's setting until someone picks one with the
+theme button next to their name (Auto, Light, Dark); the choice is kept in that browser.
 
 ## Models
 
@@ -72,7 +81,7 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
 
 ## How it works
 
-- `server/runner.py`: one real `claude` process per coding session, through the Claude Agent SDK. Approvals
+- `server/runner.py`: one real `claude` process per chat or coding session, through the Claude Agent SDK. Approvals
   and questions go to the browser. Idle processes close after 15 minutes and resume on the next message.
 - `server/accounts.py`: watches the accounts file and applies it.
 - `server/helper.py`: the light model: improves prompts and picks models.

@@ -74,7 +74,8 @@ DEFAULTS = {
     "openrouter_endpoint": "https://openrouter.ai/api/v1",
     "openrouter_key": "",
     "openrouter_model": "openrouter/auto",
-    "code_model": "auto",  # for new sessions: "auto" or a model
+    "code_model": "auto",  # for new coding sessions: "auto" or a model
+    "chat_model": "auto",  # for new chats
 }
 
 

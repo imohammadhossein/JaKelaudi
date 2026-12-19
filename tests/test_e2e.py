@@ -242,6 +242,28 @@ def test_coding_session_with_approvals(home, owner):
     assert of(r, "turn")[1]["cost"] < of(r, "turn")[0]["cost"]
 
 
+def test_chat(home, owner, member):
+    sid = new(owner, kind="chat", cwd="/etc", mode="acceptEdits")
+    s = owner.get(f"/sessions/{sid}").json()["session"]
+    # A chat has no project folder or permission mode of its own, whatever was asked for.
+    assert (s["kind"], s["mode"], s["cwd"]) == ("chat", "default", str(home / "data/chats/boss"))
+    assert owner.patch(f"/sessions/{sid}", json={"mode": "acceptEdits"}).status_code == 400
+    assert owner.post("/sessions", json={"kind": "game"}).status_code == 400
+    # Chats and coding sessions come in one list, told apart by kind; nobody sees another person's.
+    assert {(x["id"], x["kind"]) for x in owner.get("/sessions").json()["sessions"]} >= {(sid, "chat")}
+    assert sid not in {x["id"] for x in member.get("/sessions").json()["sessions"]}
+    # The model tries to write a file and run a command: a chat has neither tool, and nobody is asked.
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, idle())
+    assert not of(r, "ask") and not list((home / "data/chats").rglob("hello.py"))
+    assert {m["state"] for m in of(r, "tool")} <= {"error"} and "Done." in of(r, "text")[-1]["text"]
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
+    r = wait(owner, sid, idle(2))
+    assert "I can see" in of(r, "text")[-1]["text"] and "see 1 " not in of(r, "text")[-1]["text"]
+    assert owner.post("/improve", json={"text": "whats the capital of france", "kind": "chat"}).status_code == 200
+    assert owner.delete(f"/sessions/{sid}").status_code == 200
+
+
 def test_decline(home, owner):
     sid = new(owner, cwd="declined")
     owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})

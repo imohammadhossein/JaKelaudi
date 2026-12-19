@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, files, helper, models
 from .accounts import accounts
-from .config import USERS_FILE, WEB, WORKSPACES
+from .config import DATA, USERS_FILE, WEB, WORKSPACES
 from .hub import hub
 from .meter import meter
 from .runner import MODES, runner
@@ -148,7 +148,7 @@ def logout(request: Request, response: Response):
 
 # ---- settings and limits -----------------------------------------------------------------
 
-EDITABLE = ("helper_provider", "helper_claude_model", "openrouter_endpoint", "openrouter_key", "openrouter_model", "code_model")
+EDITABLE = ("helper_provider", "helper_claude_model", "openrouter_endpoint", "openrouter_key", "openrouter_model", "code_model", "chat_model")
 
 
 @app.get("/api/settings")
@@ -240,19 +240,25 @@ def known_model(value):
 
 @app.get("/api/sessions")
 def list_sessions(user=Depends(me)):
-    rows = db.all("SELECT * FROM sessions WHERE user_id=? AND kind='code' ORDER BY updated DESC", user["id"])
-    return {"sessions": rows, "home": str(WORKSPACES / user["name"]), "code_model": db.setting("code_model")}
+    rows = db.all("SELECT * FROM sessions WHERE user_id=? ORDER BY updated DESC", user["id"])
+    return {"sessions": rows, "home": str(WORKSPACES / user["name"]), "code_model": db.setting("code_model"),
+            "chat_model": db.setting("chat_model")}
 
 
 @app.post("/api/sessions")
 def create_session(body: dict = Body(), user=Depends(me)):
-    mode = body.get("mode", "default")
+    kind = body.get("kind", "code")
+    if kind not in ("code", "chat"):
+        raise HTTPException(400, "Unknown kind of session.")
+    mode = body.get("mode", "default") if kind == "code" else "default"
     if mode not in MODES:
         raise HTTPException(400, "Unknown permission mode.")
     sid, now = str(uuid.uuid4()), time.time()
-    db.run("INSERT INTO sessions(id,user_id,title,cwd,model,mode,created,updated) VALUES(?,?,?,?,?,?,?,?)",
-           sid, user["id"], str(body.get("title") or "")[:120], folder(user, body.get("cwd")),
-           known_model(body.get("model") or db.setting("code_model")), mode, now, now)
+    # A chat has no project: it runs in a folder of its own that holds nothing but Claude's notes.
+    cwd = folder(user, body.get("cwd")) if kind == "code" else str(DATA / "chats" / user["name"])
+    db.run("INSERT INTO sessions(id,user_id,kind,title,cwd,model,mode,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+           sid, user["id"], kind, str(body.get("title") or "")[:120], cwd,
+           known_model(body.get("model") or db.setting(kind + "_model")), mode, now, now)
     return db.one("SELECT * FROM sessions WHERE id=?", sid)
 
 
@@ -268,7 +274,7 @@ async def edit_session(body: dict = Body(), s=Depends(mine)):
     client = live and live.client
     try:
         if "mode" in body:
-            if body["mode"] not in MODES:
+            if body["mode"] not in MODES or s["kind"] == "chat":
                 raise HTTPException(400, "Unknown permission mode.")
             if client:
                 await client.set_permission_mode(body["mode"])
@@ -349,10 +355,13 @@ def decide(body: dict = Body(), s=Depends(mine)):
 @app.post("/api/improve")
 async def improve(body: dict = Body(), user=Depends(me)):
     """Stream a clearer version of what is in the message box. Nothing is sent to Claude Code."""
-    sid = body.get("session")
-    if sid is not None and not db.one("SELECT 1 FROM sessions WHERE id=? AND user_id=?", str(sid), user["id"]):
-        raise HTTPException(404, "That session no longer exists.")
-    parts = helper.improve(text_field(body, "text", 50_000), user, sid)
+    sid, kind = body.get("session"), body.get("kind", "code")
+    if sid is not None:
+        s = db.one("SELECT kind FROM sessions WHERE id=? AND user_id=?", str(sid), user["id"])
+        if not s:
+            raise HTTPException(404, "That session no longer exists.")
+        kind = s["kind"]
+    parts = helper.improve(text_field(body, "text", 50_000), user, sid, "chat" if kind == "chat" else "code")
     try:
         first = await anext(parts, "")
     except helper.HelperError as e:

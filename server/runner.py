@@ -1,4 +1,7 @@
-"""Coding sessions: one Claude Code process per open session, driven through the Agent SDK."""
+"""Sessions: one Claude Code process per open session, driven through the Agent SDK.
+
+A coding session works in a project folder with all of Claude Code's tools. A chat session is a conversation: it can
+read its attachments and search the web, and nothing else."""
 import asyncio
 import json
 import logging
@@ -21,6 +24,11 @@ log = logging.getLogger("jak.runner")
 IDLE_CLOSE = 15 * 60
 MODES = ("default", "acceptEdits", "plan")
 RESULT_LIMIT = 20_000
+CHAT_TOOLS = ["Read", "WebSearch", "WebFetch"]
+CHAT_PROMPT = """You are Claude, made by Anthropic, chatting with {name} through a web app called JaKelaudi. \
+This is an ordinary conversation, not a coding project: answer directly and conversationally, in the language the \
+person writes in, and use Markdown where it helps. You can search the web and fetch pages when a question needs \
+current or specific information, and read files the person attaches. You cannot run commands or change files."""
 
 
 def clip(text, n=RESULT_LIMIT):
@@ -39,7 +47,7 @@ class Live:
     """The running side of one coding session."""
 
     def __init__(self, session):
-        self.sid, self.uid = session["id"], session["user_id"]
+        self.sid, self.uid, self.kind = session["id"], session["user_id"], session.get("kind") or "code"
         self.client = None
         self.task = None
         self.ready = None
@@ -126,7 +134,7 @@ class Live:
         """Automatic mode: the helper picks the model for this message."""
         self.emit({"t": "choosing"})
         used = db.one("SELECT used_model FROM sessions WHERE id=?", self.sid)["used_model"]
-        choice = await helper.choose(text, [r["name"] for r in attached], used, self.uid, self.sid, self.turn)
+        choice = await helper.choose(text, [r["name"] for r in attached], used, self.uid, self.sid, self.turn, self.kind)
         if not self.stopped:
             model = choice["model"]
             await self.use(model)
@@ -148,13 +156,17 @@ class Live:
         """Owns the process. The SDK needs connect and disconnect in the same task."""
         s = db.one("SELECT * FROM sessions WHERE id=?", self.sid)
         self.stderr = []
+        # Reading is allowed in the chat's folders without asking; anywhere else it is refused in ask().
+        if self.kind == "chat":
+            user = db.one("SELECT name, display FROM users WHERE id=?", self.uid) or {}
+            setup = dict(system_prompt=CHAT_PROMPT.format(name=user.get("display") or user.get("name") or "a person"),
+                         tools=CHAT_TOOLS, allowed_tools=["WebSearch", "WebFetch"], setting_sources=[], permission_mode="default")
+        else:
+            setup = dict(system_prompt={"type": "preset", "preset": "claude_code"}, tools={"type": "preset", "preset": "claude_code"},
+                         setting_sources=["user", "project", "local"], permission_mode=s["mode"])
         options = ClaudeAgentOptions(
-            cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], permission_mode=s["mode"],
-            model=s["used_model"], add_dirs=[files.folder(self.sid)],
-            system_prompt={"type": "preset", "preset": "claude_code"},
-            tools={"type": "preset", "preset": "claude_code"},
-            setting_sources=["user", "project", "local"],
-            include_partial_messages=True, can_use_tool=self.ask, stderr=self.stderr.append,
+            cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], model=s["used_model"], add_dirs=[files.folder(self.sid)],
+            include_partial_messages=True, can_use_tool=self.ask, stderr=self.stderr.append, **setup,
         )
         error = None
         try:
@@ -306,6 +318,9 @@ class Live:
 
     async def ask(self, tool, input_, ctx):
         """Called by Claude Code whenever it wants the person's approval."""
+        if self.kind == "chat":
+            # A chat may only read its own attachments; it never asks the person about tools.
+            return PermissionResultDeny(message="In a chat you can only read the attached files and search the web.")
         future = asyncio.get_running_loop().create_future()
         msg = self.add("ask", tool=tool, input=input_, title=ctx.title, reason=ctx.decision_reason,
                        description=ctx.description, can_remember=bool(ctx.suggestions), state="waiting")
