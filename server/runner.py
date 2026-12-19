@@ -1,0 +1,400 @@
+"""Coding sessions: one Claude Code process per open session, driven through the Agent SDK."""
+import asyncio
+import json
+import logging
+import time
+import uuid
+from pathlib import Path
+
+from claude_agent_sdk import (
+    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, PermissionResultAllow, PermissionResultDeny,
+    RateLimitEvent, ResultMessage, StreamEvent, SystemMessage, TextBlock, ThinkingBlock, ToolResultBlock,
+    ToolUseBlock, UserMessage,
+)
+
+from . import db, files, helper, models
+from .config import CLAUDE_BIN
+from .hub import hub
+from .meter import meter
+
+log = logging.getLogger("jak.runner")
+IDLE_CLOSE = 15 * 60
+MODES = ("default", "acceptEdits", "plan")
+RESULT_LIMIT = 20_000
+
+
+def clip(text, n=RESULT_LIMIT):
+    return text if len(text) <= n else text[:n] + f"\n… {len(text) - n:,} more characters not shown"
+
+
+def result_text(content):
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return clip(content)
+    return clip("\n".join(p.get("text") or f"[{p.get('type', 'content')}]" for p in content if isinstance(p, dict)))
+
+
+class Live:
+    """The running side of one coding session."""
+
+    def __init__(self, session):
+        self.sid, self.uid = session["id"], session["user_id"]
+        self.client = None
+        self.task = None
+        self.ready = None
+        self.stop = asyncio.Event()
+        self.turn = None          # id of the running turn
+        self.started = 0
+        self.spoke = False        # this turn produced visible text
+        self.stopped = False      # the person (or the limit) stopped this turn
+        self.asked = False        # this turn reached Claude
+        self.queue = []           # message rows waiting for the running turn
+        self.pending = {}         # message id -> (future, context, input)
+        self.tools = {}           # tool_use id -> message id
+        self.commands = []
+        self.stderr = []
+        self.last_used = time.time()
+        self.lock = asyncio.Lock()
+
+    # ---- events --------------------------------------------------------------------------
+
+    def emit(self, event):
+        hub.send(self.uid, {"sid": self.sid, **event})
+
+    def add(self, type_, **data):
+        msg = db.add_message(self.sid, type_, data)
+        self.emit({"t": "message", "message": msg})
+        return msg
+
+    def patch(self, message_id, **changes):
+        msg = db.patch_message(message_id, **changes)
+        if msg:
+            self.emit({"t": "message", "message": msg})
+
+    def set(self, **fields):
+        for k, v in fields.items():
+            db.run(f"UPDATE sessions SET {k}=? WHERE id=?", v, self.sid)
+        self.emit({"t": "session", "session": db.one("SELECT * FROM sessions WHERE id=?", self.sid)})
+
+    # ---- sending -------------------------------------------------------------------------
+
+    async def send(self, text, attached=()):
+        self.last_used = time.time()
+        files.attach(self.sid, attached)
+        data = {"text": text, "files": [files.public(r) for r in attached]}
+        if self.turn:
+            self.queue.append(self.add("user", **data, queued=True))
+            return
+        await self.start(self.add("user", **data))
+
+    async def start(self, msg):
+        text, attached = msg["text"], files.rows_of(f["id"] for f in msg.get("files") or [])
+        # Claim the turn before the first await, so a second message queues behind it.
+        self.turn, self.started, self.spoke, self.stopped, self.asked = uuid.uuid4().hex, time.time(), False, False, False
+        self.set(status="running")
+        try:
+            async with self.lock:
+                model = db.one("SELECT model FROM sessions WHERE id=?", self.sid)["model"]
+                if model != "auto":
+                    await self.use(model)
+                await asyncio.gather(self.connect(), meter.begin(self.turn, self.uid))
+                if model == "auto" and not self.stopped:
+                    await self.choose(text, attached)
+            if self.stopped:  # stopped while still starting
+                return self.finish()
+            content = await asyncio.to_thread(files.content, text, attached)
+            self.asked = True
+            await self.client.query(content if isinstance(content, str) else self.one(content))
+        except Exception as e:
+            log.warning("session %s failed to start: %r", self.sid, e)
+            self.add("notice", level="error", text=f"Claude did not start: {self.explain(e)}")
+            self.finish()
+
+    @staticmethod
+    async def one(content):
+        yield {"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": None}
+
+    async def use(self, model):
+        s = db.one("SELECT used_model FROM sessions WHERE id=?", self.sid)
+        if model != s["used_model"]:
+            if self.client:
+                await self.client.set_model(model)
+            self.set(used_model=model)
+
+    async def choose(self, text, attached):
+        """Automatic mode: the helper picks the model for this message."""
+        self.emit({"t": "choosing"})
+        used = db.one("SELECT used_model FROM sessions WHERE id=?", self.sid)["used_model"]
+        choice = await helper.choose(text, [r["name"] for r in attached], used, self.uid, self.sid, self.turn)
+        if not self.stopped:
+            model = choice["model"]
+            await self.use(model)
+            self.add("model", model=model, name=models.name_of(model) if model else "Claude's default", why=choice["why"])
+
+    def explain(self, e):
+        tail = "\n".join(self.stderr[-8:]).strip()
+        return f"{e}\n{tail}" if tail else str(e)
+
+    async def connect(self):
+        if self.client:
+            return
+        self.stop.clear()
+        self.ready = asyncio.get_running_loop().create_future()
+        self.task = asyncio.create_task(self.run())
+        await self.ready
+
+    async def run(self):
+        """Owns the process. The SDK needs connect and disconnect in the same task."""
+        s = db.one("SELECT * FROM sessions WHERE id=?", self.sid)
+        self.stderr = []
+        options = ClaudeAgentOptions(
+            cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], permission_mode=s["mode"],
+            model=s["used_model"], add_dirs=[files.folder(self.sid)],
+            system_prompt={"type": "preset", "preset": "claude_code"},
+            tools={"type": "preset", "preset": "claude_code"},
+            setting_sources=["user", "project", "local"],
+            include_partial_messages=True, can_use_tool=self.ask, stderr=self.stderr.append,
+        )
+        error = None
+        try:
+            Path(s["cwd"]).mkdir(parents=True, exist_ok=True)
+            async with ClaudeSDKClient(options) as client:
+                info = await client.get_server_info() or {}
+                models.store(info.get("models"))
+                self.commands = [{"name": c.get("name"), "description": c.get("description", "")}
+                                 for c in info.get("commands", [])]
+                self.emit({"t": "commands", "commands": self.commands})
+                self.client = client
+                self.ready.set_result(None)
+                reader = asyncio.create_task(self.read(client))
+                stopper = asyncio.create_task(self.stop.wait())
+                await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                if reader.done() and not self.stop.is_set():
+                    error = reader.exception() or RuntimeError("the Claude process ended")
+                for t in (reader, stopper):
+                    t.cancel()
+                await asyncio.gather(reader, stopper, return_exceptions=True)
+        except Exception as e:
+            error = e
+        finally:
+            self.client = None
+            self.expire()
+        if not self.ready.done():
+            self.ready.set_exception(error or RuntimeError("stopped"))
+        elif error and not self.stop.is_set():
+            log.warning("session %s ended: %r", self.sid, error)
+            if self.turn:
+                self.add("notice", level="error", text=f"Claude stopped unexpectedly: {self.explain(error)}")
+                self.finish()
+
+    async def interrupt(self, reason=None):
+        self.stopped = True
+        self.expire()
+        for msg in self.queue:
+            self.patch(msg["id"], queued=False, unsent=True)
+        self.queue.clear()
+        if reason:
+            self.add("notice", level="limit", text=f"Stopped: {reason}")
+        if self.client and self.turn:
+            try:
+                await asyncio.wait_for(self.client.interrupt(), 10)
+            except Exception as e:
+                log.warning("interrupt failed, closing: %r", e)
+                await self.close()
+                if self.turn:
+                    self.finish()
+
+    async def close(self):
+        self.stop.set()
+        if self.task:
+            await asyncio.wait({self.task}, timeout=15)
+
+    # ---- receiving -----------------------------------------------------------------------
+
+    async def read(self, client):
+        async for m in client.receive_messages():
+            self.last_used = time.time()
+            # Claude can also start a turn itself, such as when a background task finishes.
+            if not self.turn and isinstance(m, (AssistantMessage, StreamEvent)):
+                self.turn, self.started, self.spoke, self.stopped, self.asked = uuid.uuid4().hex, time.time(), False, False, True
+                meter.active[self.turn] = self.uid
+                self.set(status="running")
+            self.handle(m)
+
+    def handle(self, m):
+        if isinstance(m, StreamEvent):
+            delta = m.event.get("delta") or {}
+            if m.parent_tool_use_id or m.event.get("type") != "content_block_delta":
+                return
+            if delta.get("type") == "text_delta":
+                self.emit({"t": "delta", "kind": "text", "text": delta["text"]})
+            elif delta.get("type") == "thinking_delta":
+                self.emit({"t": "delta", "kind": "thinking", "text": delta.get("thinking", "")})
+        elif isinstance(m, AssistantMessage):
+            for b in m.content:
+                if isinstance(b, ToolUseBlock):
+                    msg = self.add("tool", tool=b.name, input=b.input, parent=m.parent_tool_use_id, state="running")
+                    self.tools[b.id] = msg["id"]
+                elif m.parent_tool_use_id:
+                    continue  # a subagent's own words; its tool calls are shown
+                elif isinstance(b, TextBlock) and b.text.strip():
+                    self.spoke = True
+                    self.add("text", text=b.text, error=m.error)
+                elif isinstance(b, ThinkingBlock) and b.thinking.strip():
+                    self.add("thinking", text=b.thinking)
+        elif isinstance(m, UserMessage) and isinstance(m.content, list):
+            for b in m.content:
+                if isinstance(b, ToolResultBlock) and b.tool_use_id in self.tools:
+                    self.patch(self.tools.pop(b.tool_use_id), result=result_text(b.content),
+                               state="error" if b.is_error else "done")
+        elif isinstance(m, SystemMessage) and m.subtype in ("init", "status"):
+            fields = {}
+            if m.subtype == "init" and m.data.get("session_id"):
+                fields["claude_id"] = m.data["session_id"]
+            if m.data.get("permissionMode") in MODES:  # approving a plan leaves plan mode
+                fields["mode"] = m.data["permissionMode"]
+            if fields:
+                self.set(**fields)
+        elif isinstance(m, RateLimitEvent) and m.rate_limit_info.status == "rejected":
+            self.add("notice", level="limit", text="Claude refused the request: the plan's limit is reached.")
+        elif isinstance(m, ResultMessage):
+            if not self.spoke and not self.stopped and m.result and not m.is_error:
+                self.add("text", text=m.result)  # slash commands answer only here
+            if m.is_error and not self.stopped and not self.spoke:
+                detail = m.result or "; ".join(m.errors or []) or m.subtype
+                self.add("notice", level="error", text=detail)
+            self.finish(m)
+
+    def finish(self, result=None):
+        """Close the running turn, then start the next queued message."""
+        turn, self.turn = self.turn, None
+        for mid in self.tools.values():
+            self.patch(mid, state="stopped")
+        self.tools.clear()
+        cost = None
+        if result:
+            # Reported as a running total that survives resume, so keep the last one to subtract.
+            before = db.one("SELECT cost, counted FROM sessions WHERE id=?", self.sid)
+            total = result.total_cost_usd or 0
+            cost = total - before["cost"] if before and total >= before["cost"] else total
+            models.record(self.uid, self.sid, turn, result.model_usage, json.loads(before["counted"] or "{}") if before else None)
+            db.run("UPDATE sessions SET cost=?, counted=? WHERE id=?", total, json.dumps(result.model_usage or {}), self.sid)
+        if turn and (s := db.one("SELECT used_model FROM sessions WHERE id=?", self.sid)) and self.asked:
+            models.record_stopped(self.uid, self.sid, turn, s["used_model"])
+        msg = self.add("turn", seconds=round(time.time() - self.started, 1), cost=cost, stopped=self.stopped)
+        self.set(status="idle")
+        asyncio.create_task(self.settle(turn, msg["id"]))
+
+    async def settle(self, turn, message_id):
+        used = await meter.end(turn)
+        self.patch(message_id, used=used)
+        if self.queue and not self.turn:
+            user = db.one("SELECT * FROM users WHERE id=?", self.uid)
+            reason = meter.blocked(user)
+            if reason:
+                for msg in self.queue:
+                    self.patch(msg["id"], queued=False, unsent=True)
+                self.queue.clear()
+                self.add("notice", level="limit", text=reason)
+                return
+            msg = self.queue.pop(0)
+            self.patch(msg["id"], queued=False)
+            await self.start(msg)
+
+    # ---- permissions ---------------------------------------------------------------------
+
+    async def ask(self, tool, input_, ctx):
+        """Called by Claude Code whenever it wants the person's approval."""
+        future = asyncio.get_running_loop().create_future()
+        msg = self.add("ask", tool=tool, input=input_, title=ctx.title, reason=ctx.decision_reason,
+                       description=ctx.description, can_remember=bool(ctx.suggestions), state="waiting")
+        self.pending[msg["id"]] = (future, ctx, input_)
+        self.set(status="waiting")
+        self.mark(ctx.tool_use_id, "waiting")
+        try:
+            return await future
+        finally:
+            self.pending.pop(msg["id"], None)
+            self.mark(ctx.tool_use_id, "running")
+            if self.turn and not self.pending:
+                self.set(status="running")
+
+    def mark(self, tool_use_id, state):
+        if tool_use_id in self.tools:
+            self.patch(self.tools[tool_use_id], state=state)
+
+    def decide(self, message_id, decision, answers=None, note=""):
+        if message_id not in self.pending:
+            return False
+        future, ctx, input_ = self.pending[message_id]
+        if future.done():
+            return False
+        if decision == "deny":
+            result = PermissionResultDeny(message=note or "The user declined this action.")
+        else:
+            updated = {**input_, "answers": answers} if answers is not None else input_
+            result = PermissionResultAllow(
+                updated_input=updated, updated_permissions=ctx.suggestions if decision == "always" else None)
+        self.patch(message_id, state={"deny": "denied", "always": "always"}.get(decision, "allowed"),
+                   answers=answers, note=note)
+        future.set_result(result)
+        return True
+
+    def expire(self):
+        for mid, (future, _, _) in list(self.pending.items()):
+            if not future.done():
+                self.patch(mid, state="expired")
+                future.set_result(PermissionResultDeny(message="The user stopped this turn.", interrupt=True))
+
+
+class Runner:
+    def __init__(self):
+        self.live = {}
+        meter.over = self.over_limit
+
+    def get(self, session):
+        if session["id"] not in self.live:
+            self.live[session["id"]] = Live(session)
+        return self.live[session["id"]]
+
+    async def over_limit(self, user_id, reason):
+        for live in list(self.live.values()):
+            if live.uid == user_id and live.turn and not live.stopped:
+                await live.interrupt(reason)
+
+    async def drop(self, session_id):
+        live = self.live.pop(session_id, None)
+        if live:
+            await live.interrupt()
+            await live.close()
+            if live.turn:  # closed before Claude confirmed the stop: the turn must not stay on the meter
+                live.finish()
+
+    async def sweep(self):
+        """Close processes nobody has used for a while; the next message resumes the session."""
+        while True:
+            await asyncio.sleep(60)
+            for live in list(self.live.values()):
+                if live.client and not live.turn and time.time() - live.last_used > IDLE_CLOSE:
+                    await live.close()
+
+    async def shutdown(self):
+        await asyncio.gather(*(l.close() for l in self.live.values()))
+
+    @staticmethod
+    def recover():
+        """After a restart nothing is running any more; say so instead of showing it as busy."""
+        for s in db.all("SELECT id FROM sessions WHERE status!='idle'"):
+            db.add_message(s["id"], "notice", {"level": "error", "text": "The app restarted while this was running. Send a message to continue."})
+            db.run("UPDATE sessions SET status='idle' WHERE id=?", s["id"])
+            for m in db.messages(s["id"]):
+                if m["type"] == "ask" and m["state"] == "waiting":
+                    db.patch_message(m["id"], state="expired")
+                elif m["type"] == "tool" and m["state"] in ("running", "waiting"):
+                    db.patch_message(m["id"], state="stopped")
+                elif m["type"] == "user" and m.get("queued"):
+                    db.patch_message(m["id"], queued=False, unsent=True)
+
+
+runner = Runner()

@@ -1,0 +1,27 @@
+"""Paths and process environment."""
+import os
+import shutil
+from pathlib import Path
+
+import claude_agent_sdk
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path(os.environ.get("JAK_DATA", ROOT / "data"))
+WORKSPACES = Path(os.environ.get("JAK_WORKSPACES", ROOT / "workspaces"))
+USERS_FILE = Path(os.environ.get("JAK_USERS", ROOT / "users.json"))  # accounts, keys and limits; the app only reads it
+WEB = ROOT / "web"
+
+# The Claude Code that ships with the SDK, so the two always fit together.
+_bundled = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+CLAUDE_BIN = os.environ.get("JAK_CLAUDE_BIN") or (_bundled if _bundled.exists() else shutil.which("claude"))
+
+# Started from inside another Claude session, this process inherits that session's private
+# variables. The app must not act as that session or use its sign-in.
+if os.environ.get("CLAUDECODE"):
+    os.environ.pop("ANTHROPIC_BASE_URL", None)
+    for _k in [k for k in os.environ if k.startswith("CLAUDE") or k == "AI_AGENT"]:
+        os.environ.pop(_k)
+
+DATA.mkdir(parents=True, exist_ok=True)
+os.chmod(DATA, 0o700)
+WORKSPACES.mkdir(parents=True, exist_ok=True)

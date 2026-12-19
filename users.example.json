@@ -1,0 +1,13 @@
+{
+  "users": [
+    {
+      "user": "mh",
+      "name": "MH",
+      "owner": true,
+      "limit": { "5h": 20, "weekly": 20 },
+      "ssh_keys": [
+        "ssh-ed25519 AAAA...the public key, from the .pub file... laptop"
+      ]
+    }
+  ]
+}

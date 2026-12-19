@@ -1,0 +1,454 @@
+"""End-to-end: real server, real `claude` program, stubbed model. Run with: .venv/bin/pytest tests"""
+import asyncio
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+import httpx
+import pytest
+import websockets
+from PIL import Image
+
+ROOT = Path(__file__).parent.parent
+PORT = 8951
+URL = f"http://127.0.0.1:{PORT}"
+PW = "correct horse battery"
+
+
+@pytest.fixture(scope="module")
+def home(tmp_path_factory):
+    home = tmp_path_factory.mktemp("jak")
+    accounts(home, [person(home, "boss", 60, owner=True, name="The Boss"), person(home, "kim")])
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "PYTHONPATH": str(ROOT)}
+    log = open(home / "server.log", "w")
+    p = subprocess.Popen([sys.executable, "-m", "tests.demo", str(PORT), str(home)], cwd=ROOT, env=env, stdout=log, stderr=log)
+    for _ in range(100):
+        try:
+            httpx.get(URL + "/api/me")
+            break
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    yield home
+    p.terminate()
+    p.wait(20)
+    print((home / "server.log").read_text()[-3000:])
+
+
+_address = iter(range(1, 250))
+
+
+def client():
+    """Each from its own address, because failed sign-ins are counted per address."""
+    return httpx.Client(base_url=URL + "/api", headers={"x-jak": "1", "x-forwarded-for": f"198.51.100.{next(_address)}"}, timeout=30)
+
+
+def keypair(home, name, *args):
+    f = home / name
+    if not f.exists():
+        subprocess.run(["ssh-keygen", "-q", "-N", "", "-C", name, "-f", f, *(args or ("-t", "ed25519"))], check=True)
+    return f
+
+
+def sign(key, text, namespace="jakelaudi"):
+    return subprocess.run(["ssh-keygen", "-Y", "sign", "-n", namespace, "-f", key], input=text.encode(), capture_output=True, check=True).stdout.decode()
+
+
+def person(home, user, limit=20, keys=None, **kw):
+    return {"user": user, "limit": limit, "ssh_keys": [keypair(home, k).with_suffix(".pub").read_text() for k in keys or [user + "_key"]], **kw}
+
+
+def accounts(home, users):
+    """Replace the accounts file the way an editor does."""
+    text = users if isinstance(users, str) else json.dumps({"users": users})
+    (home / "users.tmp").write_text(text)
+    (home / "users.tmp").rename(home / "users.json")
+
+
+def login(c, name, key, pw=PW, text=None, namespace="jakelaudi", **kw):
+    a = c.post("/login/start", json={"name": name}).json()
+    return c.post("/login", json={"name": name, "password": pw, "id": a["id"], "signature": sign(key, text or a["text"], namespace), **kw})
+
+
+def first_login(c, name, key):
+    assert login(c, name, key).json() == {"first": True}
+    r = login(c, name, key, repeat=PW)
+    assert r.status_code == 200 and "name" in r.json(), r.text
+    return c
+
+
+@pytest.fixture(scope="module")
+def owner(home):
+    return first_login(client(), "boss", keypair(home, "boss_key"))
+
+
+@pytest.fixture(scope="module")
+def member(home, owner):
+    return first_login(client(), "kim", keypair(home, "kim_key"))
+
+
+def new(c, **kw):
+    r = c.post("/sessions", json={"model": "opus", **kw})
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def wait(c, sid, until, seconds=40):
+    end = time.time() + seconds
+    while time.time() < end:
+        r = c.get(f"/sessions/{sid}").json()
+        if until(r):
+            return r
+        time.sleep(0.1)
+    r.pop("commands", None)
+    raise AssertionError("timed out: " + json.dumps(r, indent=1)[-3500:])
+
+
+def idle(n=1):
+    """n turns finished and measured."""
+    return lambda r: r["session"]["status"] == "idle" and len([m for m in r["messages"] if m["type"] == "turn" and "used" in m]) >= n
+
+
+def waiting(r):
+    return any(m["type"] == "ask" and m["state"] == "waiting" for m in r["messages"])
+
+
+def of(r, type_):
+    return [m for m in r["messages"] if m["type"] == type_]
+
+
+def asked(r):
+    return next(m for m in of(r, "ask") if m["state"] == "waiting")
+
+
+def usage(home, **kw):
+    f = home / "usage.json"
+    f.write_text(json.dumps({**json.loads(f.read_text()), **kw}))
+
+
+def test_access_rules(owner, member):
+    anon = client()
+    assert anon.get("/sessions").status_code == 401
+    assert httpx.post(URL + "/api/login", json={"name": "boss", "password": PW}).status_code == 403  # no header
+    assert member.get("/settings").status_code == member.get("/settings/helper-models").status_code == 403
+    # Nothing in the interface can change who may sign in or how much they may use.
+    for method, path in (("GET", "/users"), ("POST", "/users"), ("PATCH", "/users/1"), ("DELETE", "/users/2"), ("POST", "/join")):
+        assert owner.request(method, path, json={"cap_5h": 100}).status_code in (404, 405)
+    owner.put("/settings", json={"cap_5h": 100, "accounts_file": "/tmp/x"})
+    assert owner.get("/limits").json()["windows"]["five_hour"]["cap"] == 60
+    assert owner.get("/me").json()["user"] == {"user": "boss", "name": "The Boss", "role": "owner"}
+    assert member.post("/sessions", json={"cwd": "/etc"}).status_code == 403
+    assert member.post("/sessions", json={"cwd": "../boss"}).status_code == 403
+    sid = new(owner)
+    for r in (member.get(f"/sessions/{sid}"), member.post(f"/sessions/{sid}/messages", json={"text": "x"}), member.delete(f"/sessions/{sid}")):
+        assert r.status_code == 404
+
+
+def test_sign_in(home, owner, member):
+    boss, kim = keypair(home, "boss_key"), keypair(home, "kim_key")
+    ok = login(client(), "BOSS", boss)
+    assert ok.status_code == 200 and "HttpOnly" in ok.headers["set-cookie"] and "samesite=strict" in ok.headers["set-cookie"].lower()
+    wrong = [login(client(), "boss", boss, "not the password"), login(client(), "boss", kim), login(client(), "nobody", boss),
+             login(client(), "boss", boss, text="something else"), login(client(), "boss", boss, namespace="file")]
+    assert {(r.status_code, r.json()["detail"]) for r in wrong} == {(400, "The name, password and SSH key don't match.")}
+    # A signature works once, and only for the account it was asked for.
+    c = client()
+    a = c.post("/login/start", json={"name": "boss"}).json()
+    body = {"name": "boss", "password": PW, "id": a["id"], "signature": sign(boss, a["text"])}
+    assert c.post("/login", json={**body, "name": "kim"}).status_code == 400
+    assert c.post("/login", json=body).status_code == 400
+
+
+def test_accounts_file(home, owner, member):
+    keypair(home, "rsa_key", "-t", "rsa", "-b", "3072"), keypair(home, "ec_key", "-t", "ecdsa")
+    base = [person(home, "boss", 60, owner=True, name="The Boss"), person(home, "kim")]
+    guest = client()
+    assert login(guest, "lee", home / "rsa_key").status_code == 400  # not in the file
+    accounts(home, [*base, person(home, "lee", {"5h": 7, "weekly": 3.5}, ["rsa_key", "ec_key"])])
+    time.sleep(3)
+    # The first sign-in needs a listed key, a long enough password and the same password twice.
+    assert login(guest, "lee", home / "boss_key").status_code == 400
+    assert "at least 10" in login(guest, "lee", home / "rsa_key", "short").json()["detail"]
+    assert "differ" in login(guest, "lee", home / "rsa_key", repeat="something else").json()["detail"]
+    first_login(guest, "lee", home / "rsa_key")
+    assert login(client(), "lee", home / "rsa_key", "a different one", repeat="a different one").status_code == 400
+    assert login(client(), "lee", home / "ec_key").status_code == 200
+    w = guest.get("/limits").json()["windows"]
+    assert (w["five_hour"]["cap"], w["seven_day"]["cap"]) == (7, 3.5)
+    # A mistake in the file changes nothing and is reported to the owner.
+    for bad, why in (("{", "not valid JSON"), ('{"users": [{"user": "boss", "limit": 120, "ssh_keys": ["x"]}]}', "from 0 to 100"),
+                     ('{"users": [{"user": "boss", "ssh_keys": ["hello"]}]}', "supported SSH public key"), ('{"users": [{"user": "boss", "ssh_keys": []}]}', "at least one"),
+                     ('{"users": [{"user": "boss", "limits": 5, "ssh_keys": []}]}', "unknown field 'limits'")):
+        accounts(home, bad)
+        time.sleep(2.6)
+        assert why in owner.get("/settings").json()["accounts_error"]
+        assert guest.get("/limits").json()["windows"]["five_hour"]["cap"] == 7
+    # Taking a key away signs that person out; the other key still works with the same password.
+    accounts(home, [*base, person(home, "lee", 9, ["ec_key"])])
+    time.sleep(2.6)
+    assert guest.get("/sessions").status_code == 401 and owner.get("/settings").json()["accounts_error"] is None
+    assert login(client(), "lee", home / "rsa_key").status_code == 400 and login(guest, "lee", home / "ec_key").status_code == 200
+    # Changing the database instead of the file doesn't last.
+    db_run(home, "UPDATE users SET cap_5h=100, role='owner' WHERE name='lee'")
+    time.sleep(2.6)
+    assert guest.get("/limits").json()["windows"]["five_hour"]["cap"] == 9 and guest.get("/settings").status_code == 403
+    # Out of the file means out of the app; nobody else notices.
+    accounts(home, base)
+    time.sleep(2.6)
+    assert guest.get("/sessions").status_code == 401 and login(client(), "lee", home / "ec_key").status_code == 400
+    assert member.get("/sessions").status_code == owner.get("/sessions").status_code == 200
+
+
+def db_run(home, sql):
+    con = sqlite3.connect(home / "data/app.db", timeout=10)
+    with con:
+        con.execute(sql)
+    con.close()
+
+
+def test_guesses_are_slowed(home, owner):
+    key = keypair(home, "boss_key")
+    attacker = {"x-jak": "1", "x-forwarded-for": "203.0.113.9"}
+    with httpx.Client(base_url=URL + "/api", headers=attacker, timeout=30) as c:
+        seen = [login(c, "boss", key, "guess").json()["detail"] for _ in range(10)]
+        assert "Too many" not in "".join(seen) and "Too many" in c.post("/login/start", json={"name": "boss"}).json()["detail"]
+    assert login(client(), "boss", key).status_code == 200  # the owner, from elsewhere, is not locked out
+
+
+def test_coding_session_with_approvals(home, owner):
+    sid = new(owner, cwd="demo")
+    target = home / "workspaces/boss/demo/hello.py"
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, waiting)
+    assert asked(r)["tool"] == "Write" and not target.exists()
+    assert owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow"}).status_code == 200
+    r = wait(owner, sid, waiting)
+    assert target.exists() and asked(r)["tool"] == "Bash"
+    owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow"})
+    r = wait(owner, sid, idle())
+    assert "Hello, world!" in of(r, "tool")[1]["result"]
+    assert [m["state"] for m in of(r, "tool")] == ["done", "done"]
+    assert "Done." in of(r, "text")[-1]["text"] and r["commands"]
+    assert of(r, "turn")[0]["used"]["five_hour"] > 0
+    # A second turn keeps the conversation, and is not billed for the first one again.
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
+    r = wait(owner, sid, idle(2))
+    assert "I can see" in of(r, "text")[-1]["text"] and "see 1 " not in of(r, "text")[-1]["text"]
+    assert of(r, "turn")[1]["cost"] < of(r, "turn")[0]["cost"]
+
+
+def test_decline(home, owner):
+    sid = new(owner, cwd="declined")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, waiting)
+    owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "deny", "note": "use another name"})
+    r = wait(owner, sid, waiting)
+    assert "use another name" in of(r, "tool")[0]["result"] and not (home / "workspaces/boss/declined/hello.py").exists()
+    owner.post(f"/sessions/{sid}/stop")
+    r = wait(owner, sid, idle())
+    assert of(r, "turn")[-1]["stopped"] and not waiting(r)
+
+
+def test_accept_edits_and_question(home, owner):
+    sid = new(owner, cwd="edits", mode="acceptEdits")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, waiting)
+    assert asked(r)["tool"] == "Bash"  # the edit went through without asking
+    owner.post(f"/sessions/{sid}/stop")
+    wait(owner, sid, idle())
+    owner.post(f"/sessions/{sid}/messages", json={"text": "QUESTION"})
+    r = wait(owner, sid, waiting)
+    assert asked(r)["tool"] == "AskUserQuestion"
+    owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow", "answers": {"Which database should I use?": "SQLite"}})
+    r = wait(owner, sid, idle(2))
+    assert "SQLite" in of(r, "text")[-1]["text"]
+
+
+def test_queue_and_stop(owner):
+    sid = new(owner)
+    owner.post(f"/sessions/{sid}/messages", json={"text": "SLOW please"})
+    wait(owner, sid, lambda r: r["session"]["status"] == "running")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
+    r = wait(owner, sid, idle(2), 60)
+    assert "I can see" in of(r, "text")[-1]["text"] and not of(r, "user")[1]["queued"]
+    owner.post(f"/sessions/{sid}/messages", json={"text": "SLOW again"})
+    time.sleep(4)
+    owner.post(f"/sessions/{sid}/stop")
+    r = wait(owner, sid, idle(3), 10)
+    assert of(r, "turn")[-1]["stopped"]
+
+
+def test_attachments(home, owner, member):
+    def up(name, data, c=owner):
+        return c.post("/files", params={"name": name}, content=data)
+
+    def picture(size, fmt):
+        out = io.BytesIO()
+        Image.effect_noise(size, 90).convert("RGB").save(out, fmt)
+        return out.getvalue()
+
+    word = io.BytesIO()
+    with zipfile.ZipFile(word, "w") as z:
+        z.writestr("word/document.xml", '<w:document xmlns:w="urn:w"><w:p><w:r><w:t>Budget for </w:t></w:r><w:r><w:t>2027</w:t></w:r></w:p></w:document>')
+    shot = up("../../shot 1.png", picture((300, 200), "PNG")).json()
+    assert shot["name"] == "shot 1.png" and shot["kind"] == "image"
+    big, doc = up("big.jpg", picture((3000, 2400), "JPEG")).json(), up("plan.docx", word.getvalue()).json()
+    fake = up("fake.png", b"\x89PNG\r\n\x1a\nnot a picture").json()
+    assert up("empty.txt", b"").status_code == 400 and up("huge.bin", b"x" * (25 * 2**20 + 1)).status_code == 413
+    # Other accounts can't see or send them.
+    assert member.get(f"/files/{shot['id']}").status_code == 404
+    theirs = new(member)
+    assert member.post(f"/sessions/{theirs}/messages", json={"text": "x", "files": [shot["id"]]}).status_code == 400
+    sid, ids = new(owner, cwd="files"), [f["id"] for f in (shot, big, doc, fake)]
+    assert owner.post(f"/sessions/{sid}/messages", json={"text": "LOOK at these", "files": ids}).status_code == 200
+    r = wait(owner, sid, idle())
+    said = of(r, "text")[-1]["text"]
+    assert "['image:image/png', 'image:image/jpeg']" in said and "shot 1.png (shown above)" in said and "fake.png\n" in said + "\n"
+    folder = home / "data/files" / sid
+    assert (folder / "plan.docx.txt").read_text() == "Budget for 2027" and "plan.docx.txt" in said
+    assert [f["name"] for f in of(r, "user")[0]["files"]] == ["shot 1.png", "big.jpg", "plan.docx", "fake.png"]
+    got = owner.get(f"/files/{shot['id']}")
+    assert got.headers["content-type"] == "image/png" and got.headers["content-disposition"].startswith("inline")
+    assert owner.get(f"/files/{fake['id']}").headers["x-content-type-options"] == "nosniff"
+    assert owner.get(f"/files/{doc['id']}").headers["content-disposition"].startswith("attachment")
+    # A sent file can't be sent or removed again; only a file, without words, is fine.
+    assert owner.post(f"/sessions/{sid}/messages", json={"text": "x", "files": [shot["id"]]}).status_code == 400
+    assert owner.delete(f"/files/{shot['id']}").status_code == 409
+    again = up("shot 1.png", picture((10, 10), "PNG")).json()
+    assert owner.post(f"/sessions/{sid}/messages", json={"text": "", "files": [again["id"]]}).status_code == 200
+    wait(owner, sid, waiting)
+    assert (folder / "shot 1-2.png").exists()
+    unsent = up("unsent.txt", b"hello").json()
+    assert owner.delete(f"/files/{unsent['id']}").status_code == 200 and owner.get(f"/files/{unsent['id']}").status_code == 404
+    owner.delete(f"/sessions/{sid}")
+    assert not folder.exists() and owner.get(f"/files/{shot['id']}").status_code == 404
+
+
+def test_models(home, owner):
+    cat = owner.get("/limits").json()["catalog"]
+    now = [m for m in cat if not m["older"]]
+    assert [m["value"] for m in now] == ["haiku", "sonnet", "opus", "fable"]  # cheapest first
+    assert now[0]["name"] == "Haiku 5.5" and now[0]["about"] == "Fastest for quick answers"
+    assert all(m["price"] for m in cat) and not any(m["value"] == "default" for m in cat)
+    assert owner.post("/sessions", json={"model": "gpt-9"}).status_code == 400
+    start = owner.get("/limits").json()["models"]
+    sid = new(owner, model="auto")
+
+    def turn(text, n):
+        assert owner.post(f"/sessions/{sid}/messages", json={"text": text}).status_code == 200
+        return wait(owner, sid, idle(n))
+    r = turn("REMEMBER the small change in the readme", 1)
+    assert (of(r, "model")[0]["model"], of(r, "model")[0]["why"]) == ("haiku", "a small, clear task")
+    assert r["session"]["model"] == "auto" and r["session"]["used_model"] == "haiku"
+    r = turn("REMEMBER this HARD bug in the scheduler", 2)  # switches while the process runs
+    assert of(r, "model")[1]["model"] == "opus" and "see 1 " not in of(r, "text")[-1]["text"]
+    r = turn("REMEMBER this", 3)
+    assert of(r, "model")[2] == {**of(r, "model")[2], "model": "opus", "why": "short follow-up"}
+    r = turn("REMEMBER the GARBLED answer of the helper", 4)
+    assert of(r, "model")[3]["model"] == "opus" and "could not be read" in of(r, "model")[3]["why"]
+    owner.patch(f"/sessions/{sid}", json={"model": "sonnet"})
+    r = turn("REMEMBER with a model I chose", 5)
+    assert len(of(r, "model")) == 4 and r["session"]["used_model"] == "sonnet"
+    # Each model's use is counted once, and the shares add up to what the account used.
+    time.sleep(2)
+    v = owner.get("/limits").json()
+    used = {m: {k: u[k] - start.get(m, {}).get(k, 0) for k in ("tokens", "cost")} for m, u in v["models"].items()}
+    per_call = 1200 + 150
+    assert used["claude-sonnet-5-5"]["tokens"] == per_call and used["claude-opus-5-5"]["tokens"] == 3 * per_call
+    assert used["claude-haiku-5-5"]["tokens"] == 5 * per_call  # one turn, three choices, and one asked twice
+    assert used["claude-opus-5-5"]["cost"] == pytest.approx(3 * (1200 * 4 + 150 * 20) / 1e6, rel=0.01)
+    for win in ("five_hour", "seven_day"):
+        assert sum(u[win] for u in v["models"].values()) == pytest.approx(v["windows"][win]["used"], abs=0.1)
+
+
+def test_helper(owner, member):
+    sid = new(owner)
+    d = owner.post("/improve", json={"text": "make hello script plz", "session": sid})
+    assert d.status_code == 200 and d.text.startswith("Create `hello.py`")
+    assert not owner.get(f"/sessions/{sid}").json()["messages"]  # nothing was sent to Claude Code
+    assert member.post("/improve", json={"text": "x", "session": sid}).status_code == 404
+    s = {"helper_provider": "openrouter", "openrouter_endpoint": f"http://127.0.0.1:{PORT + 1}/router"}
+    assert owner.put("/settings", json={"openrouter_endpoint": "http://example.com"}).status_code == 400
+    owner.put("/settings", json={**s, "openrouter_key": "sk-or-bad"})
+    assert "No auth credentials" in owner.post("/settings/test").json()["detail"]
+    assert "No auth credentials" in owner.post("/improve", json={"text": "x"}).json()["detail"]
+    saved = owner.put("/settings", json={"openrouter_key": "sk-or-test"}).json()
+    assert "sk-or-test" not in json.dumps(saved) and saved["openrouter_key_hint"] == "…test"
+    assert owner.post("/settings/test").json()["reply"] == "Hello from the router."
+    assert [m["id"] for m in owner.get("/settings/helper-models").json()] == ["tiny/model", "mid/model", "dear/model", "gift/model:free"]
+    u = owner.get("/limits").json()["models"]["tiny/model"]
+    assert (u["source"], u["tokens"], u["cost"], u["five_hour"]) == ("openrouter", 120, 0.0012, 0)
+    # The key is not carried to a different endpoint.
+    owner.put("/settings", json={"openrouter_endpoint": "https://elsewhere.example/v1"})
+    assert owner.get("/settings").json()["openrouter_key_hint"] == ""
+    owner.put("/settings", json={"helper_provider": "claude"})
+
+
+def five_hour(*people):
+    return [c.get("/limits").json()["windows"]["five_hour"]["used"] for c in people]
+
+
+def test_limits_are_per_account(home, owner, member):
+    time.sleep(3)
+    before = five_hour(owner, member)
+    # Use from outside the app is nobody's.
+    usage(home, five_hour=45.0)
+    owner.get("/limits?fresh=true"); time.sleep(6); owner.get("/limits?fresh=true")
+    assert five_hour(owner, member) == before
+    sid = new(member)
+    member.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
+    wait(member, sid, idle())
+    after = five_hour(owner, member)
+    assert after[1] > before[1] and after[0] == before[0]
+
+
+def test_running_turn_stops_at_limit(home, owner, member):
+    sid = new(member)
+    member.post(f"/sessions/{sid}/messages", json={"text": "SLOW please"})
+    wait(member, sid, lambda r: r["session"]["status"] == "running")
+    time.sleep(3)
+    usage(home, five_hour=45.0 + 25)  # 25 points more than before, above the 20% share
+    r = wait(member, sid, idle(), 15)
+    assert any("5-hour limit is used up" in m["text"] for m in of(r, "notice"))
+    refused = member.post(f"/sessions/{sid}/messages", json={"text": "more"})
+    assert refused.status_code == 429 and "5-hour" in refused.json()["detail"]
+    v = member.get("/limits").json()["windows"]["five_hour"]
+    assert v["left"] == 0 and v["cap"] == 20
+    assert owner.get("/limits").json()["windows"]["five_hour"]["left"] > 0
+    accounts(home, [person(home, "boss", 60, owner=True, name="The Boss"), person(home, "kim", {"5h": 60, "weekly": 20})])
+    time.sleep(2.6)
+    assert member.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"}).status_code == 200
+    wait(member, sid, idle(2))
+
+
+def test_live_events(owner):
+    cookie = "; ".join(f"{k}={v}" for k, v in owner.cookies.items())
+
+    async def go():
+        url = f"ws://127.0.0.1:{PORT}/ws"
+        for bad in ({"Cookie": cookie, "Origin": "https://evil.example"}, {"Origin": URL}):
+            with pytest.raises(websockets.InvalidStatus):
+                await websockets.connect(url, additional_headers=bad)
+        async with websockets.connect(url, additional_headers={"Cookie": cookie, "Origin": URL}) as ws:
+            sid = await asyncio.to_thread(new, owner)
+            await asyncio.to_thread(lambda: owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"}))
+            seen, text = set(), ""
+            while "turn" not in seen:
+                e = json.loads(await asyncio.wait_for(ws.recv(), 30))
+                seen.add(e["message"]["type"] if e["t"] == "message" else e["t"])
+                text += e.get("text", "") if e["t"] == "delta" else ""
+            assert {"limits", "session", "commands", "user", "delta", "text"} <= seen and "I can see" in text
+    asyncio.run(go())
+
+
+def test_delete(owner):
+    sid = new(owner)
+    owner.post(f"/sessions/{sid}/messages", json={"text": "SLOW"})
+    wait(owner, sid, lambda r: r["session"]["status"] == "running")
+    assert owner.delete(f"/sessions/{sid}").status_code == 200
+    assert owner.get(f"/sessions/{sid}").status_code == 404

@@ -1,0 +1,20 @@
+# Keeps the "claude" user away from this server's own internal services, several of which trust any local
+# connection (Redis, Caddy's admin API, mail). Nobody else is affected. Loaded each time jakelaudi.service starts.
+# A new internal service on another port has to be added here by hand.
+table inet jakelaudi
+delete table inet jakelaudi
+table inet jakelaudi {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname "lo" meta skuid "claude" tcp dport {
+			25, 465, 587, 993,          # mail
+			2019, 2053, 10001, 10002,   # Caddy admin, Xray
+			3306, 33060, 6379,          # MySQL, Redis
+			4000, 6333, 6334,           # python service, Qdrant
+			8000, 8010, 8080, 8090,     # sites and their APIs, reached through Caddy instead
+			8455, 8787,                 # this app, Nava Studio
+			8891, 11332-11334,          # OpenDKIM, Rspamd
+			9000, 9001                  # MinIO
+		} counter reject with tcp reset
+	}
+}

@@ -1,0 +1,17 @@
+# JaKelaudi: web interface for Claude Code (jakelaudi.service on 127.0.0.1:8455, /root/JaKelaudi/README.md).
+# Sign-in is in the app: password and SSH key.
+jakelaudi.mymentora.org {
+	encode gzip zstd
+	header Strict-Transport-Security "max-age=31536000"
+	@attachment path /api/files
+	@other not path /api/files
+	request_body @attachment {
+		max_size 26MB
+	}
+	request_body @other {
+		max_size 2MB
+	}
+	reverse_proxy 127.0.0.1:8455 {
+		flush_interval -1
+	}
+}

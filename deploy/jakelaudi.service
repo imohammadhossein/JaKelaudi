@@ -1,0 +1,45 @@
+# JaKelaudi: web interface for Claude Code. Runs as the "claude" user, which has no root rights.
+[Unit]
+Description=JaKelaudi (web interface for Claude Code)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=claude
+Group=claude
+WorkingDirectory=/opt/jakelaudi
+# "+" runs this one step as root: it limits what the claude user can reach on this machine.
+ExecStartPre=+/usr/sbin/nft -f /opt/jakelaudi/claude-user.nft
+ExecStart=/opt/jakelaudi/.venv/bin/uvicorn server.app:app --host 127.0.0.1 --port 8455 --no-access-log
+Environment=HOME=/home/claude PATH=/home/claude/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=JAK_DATA=/var/lib/jakelaudi JAK_WORKSPACES=/home/claude/projects JAK_USERS=/etc/jakelaudi/users.json
+Environment=DISABLE_AUTOUPDATER=1 PYTHONUNBUFFERED=1
+StateDirectory=jakelaudi
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+# No way to gain rights, and only its own folders are writable.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/home/claude
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# The mail server and websites on this machine come first.
+MemoryHigh=3G
+MemoryMax=4G
+TasksMax=1000
+CPUWeight=50
+
+[Install]
+WantedBy=multi-user.target
