@@ -25,8 +25,13 @@ DRAFT = "Create `hello.py` in this project. It should print a greeting for the n
 
 def blocks_for(body):
     system = json.dumps(body.get("system", ""))
-    if "You rewrite a person's rough request" in system:
-        return [("text", DRAFT)]
+    if "Language: <the language the person wrote in" in system:  # the rewriter
+        request = json.dumps(body["messages"]).split("<request>")[-1]
+        return [("text", "Language: %s\n---\n%s" % ("Persian" if "\\u06" in request else "English", DRAFT))]
+    if "You translate a reply" in system:
+        language = system.split("You translate a reply from an AI assistant into ")[1].split(",")[0]
+        text = json.loads(json.dumps(body["messages"]).split("<reply>\\n")[-1].split("\\n</reply>")[0].join('""'))
+        return [("text", f"(in {language}) {text}")]
     if "You pick the model" in system:
         task = json.dumps(body["messages"]).split("<task>")[1]
         if "GARBLED" in task:
@@ -54,6 +59,10 @@ def blocks_for(body):
     if "LOOK" in prompt:
         kinds = [p["type"] + ":" + p["source"]["media_type"] for m in messages if isinstance(m["content"], list) for p in m["content"] if p["type"] == "image"]
         return [("text", f"Images: {kinds}. Prompt: {prompt}")]
+    if "DANGER" in prompt:  # tries what the safety rules refuse, then reports
+        steps = [("Bash", {"command": "sudo reboot", "description": "Restart"}), ("Read", {"file_path": "$DATA/../users.json"}),
+                 ("Bash", {"command": "rm -rf ~", "description": "Clean up"})]
+        return [("tool", *steps[results])] if results < len(steps) else [("text", "Everything I tried was refused.")]
     if "SLOW" in prompt:
         return [("slow", "word " * 400)]
     if "REMEMBER" in prompt:
@@ -92,7 +101,8 @@ async def messages(request: Request):
         for i, b in enumerate(blocks):
             if b[0] == "tool":
                 yield ev("content_block_start", index=i, content_block={"type": "tool_use", "id": f"toolu_{n}_{i}", "name": b[1], "input": {}})
-                yield ev("content_block_delta", index=i, delta={"type": "input_json_delta", "partial_json": json.dumps(b[2]).replace("$CWD", cwd)})
+                data = cwd.split("/workspaces/")[0] + "/data"
+                yield ev("content_block_delta", index=i, delta={"type": "input_json_delta", "partial_json": json.dumps(b[2]).replace("$CWD", cwd).replace("$DATA", data)})
             else:
                 yield ev("content_block_start", index=i, content_block={"type": "text", "text": ""})
                 for j in range(0, len(b[1]), 12):

@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import time
 import uuid
@@ -12,12 +13,12 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, We
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, db, files, helper, models
+from . import auth, db, files, guard, helper, models
 from .accounts import accounts
 from .config import DATA, USERS_FILE, WEB, WORKSPACES
 from .hub import hub
 from .meter import meter
-from .runner import MODES, runner
+from .runner import runner
 
 log = logging.getLogger("jak")
 COOKIE = "jak_login"
@@ -51,7 +52,7 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 
 @app.middleware("http")
-async def guard(request: Request, call_next):
+async def header_guard(request: Request, call_next):
     # A page on another site cannot set this header, so it cannot act with the person's cookie.
     if request.method not in ("GET", "HEAD") and request.headers.get("x-jak") != "1":
         return Response("Missing header", 403)
@@ -215,16 +216,41 @@ def mine(sid: str, user=Depends(me)):
     return s
 
 
+def home_of(user):
+    return guard.resolve(WORKSPACES / user["name"])
+
+
 def folder(user, value):
-    """Where a coding session works. Members stay in their own workspace folder."""
-    home = (WORKSPACES / user["name"]).resolve()
-    path = Path(str(value or "").strip() or "main").expanduser()
-    path = (path if path.is_absolute() else home / path).resolve()
-    if user["role"] != "owner" and path != home and home not in path.parents:
-        raise HTTPException(403, f"Your projects live in {home}. Pick a folder there.")
+    """Where a coding session works. Members stay in their own workspace folder; nobody works in the app's data,
+    a sign-in or a system folder."""
+    path = guard.resolve(str(value or "").strip() or "main", home_of(user))
     if path.exists() and not path.is_dir():
         raise HTTPException(400, "That path is a file, not a folder.")
+    if why := guard.folder_problem(path, user["role"] == "owner", home_of(user)):
+        raise HTTPException(403, why)
     return str(path)
+
+
+@app.get("/api/folders")
+def browse(path: str = "", user=Depends(me)):
+    """The folders in one folder, for picking a coding session's folder."""
+    home, boss = home_of(user), user["role"] == "owner"
+    home.mkdir(parents=True, exist_ok=True)
+    here = guard.resolve(path or home, home)
+    if not boss and not guard.inside(here, home):
+        here = home
+    if guard.is_secret(here):
+        raise HTTPException(403, "This folder holds the app's data or a sign-in.")
+    if not here.is_dir():
+        raise HTTPException(404, "That folder doesn't exist.")
+    try:
+        entries = sorted((e for e in os.scandir(here) if not e.name.startswith(".") and e.is_dir()), key=lambda e: e.name.lower())
+    except OSError as e:
+        raise HTTPException(403, "The app can't open this folder.") from e
+    shown = [e.name for e in entries[:500] if not guard.is_secret(guard.resolve(e.path)) and (boss or guard.inside(guard.resolve(e.path), home))]
+    up = here.parent if here != here.parent and (boss or here != home) else None
+    return {"path": str(here), "home": str(home), "up": str(up) if up else None, "folders": shown,
+            "more": len(entries) > 500, "problem": guard.folder_problem(here, boss, home)}
 
 
 def title_from(text):
@@ -250,9 +276,7 @@ def create_session(body: dict = Body(), user=Depends(me)):
     kind = body.get("kind", "code")
     if kind not in ("code", "chat"):
         raise HTTPException(400, "Unknown kind of session.")
-    mode = body.get("mode", "default") if kind == "code" else "default"
-    if mode not in MODES:
-        raise HTTPException(400, "Unknown permission mode.")
+    mode = "default"  # fixed for everyone: Claude asks before it acts, and the safety rules refuse what is dangerous
     sid, now = str(uuid.uuid4()), time.time()
     # A chat has no project: it runs in a folder of its own that holds nothing but Claude's notes.
     cwd = folder(user, body.get("cwd")) if kind == "code" else str(DATA / "chats" / user["name"])
@@ -274,11 +298,7 @@ async def edit_session(body: dict = Body(), s=Depends(mine)):
     client = live and live.client
     try:
         if "mode" in body:
-            if body["mode"] not in MODES or s["kind"] == "chat":
-                raise HTTPException(400, "Unknown permission mode.")
-            if client:
-                await client.set_permission_mode(body["mode"])
-            db.run("UPDATE sessions SET mode=? WHERE id=?", body["mode"], s["id"])
+            raise HTTPException(400, "Permissions are fixed: Claude asks before it acts, and dangerous actions are always refused.")
         if "model" in body:
             # Takes effect with the next message; a running turn keeps its model.
             db.run("UPDATE sessions SET model=? WHERE id=?", known_model(body["model"]), s["id"])
@@ -288,6 +308,8 @@ async def edit_session(body: dict = Body(), s=Depends(mine)):
         raise HTTPException(502, f"Claude did not accept the change: {e}") from e
     if "title" in body:
         db.run("UPDATE sessions SET title=? WHERE id=?", text_field(body, "title", 120), s["id"])
+    if "lang" in body:
+        db.run("UPDATE sessions SET lang=? WHERE id=?", reply_language(body["lang"]), s["id"])
     s = db.one("SELECT * FROM sessions WHERE id=?", s["id"])
     hub.send(s["user_id"], {"t": "session", "sid": s["id"], "session": s})
     return s
@@ -302,6 +324,12 @@ async def delete_session(s=Depends(mine)):
     return {}
 
 
+def reply_language(value):
+    """Replies are shown in this language; English, or nothing, means as Claude wrote them."""
+    name = helper.language_name(value if isinstance(value, str) else "")
+    return "" if name.lower() in ("", "english") else name
+
+
 @app.post("/api/sessions/{sid}/messages")
 async def post_message(body: dict = Body(), s=Depends(mine), user=Depends(me)):
     ids = body.get("files") or []
@@ -311,16 +339,24 @@ async def post_message(body: dict = Body(), s=Depends(mine), user=Depends(me)):
     if not all(f and f["session_id"] is None for f in attached):
         raise HTTPException(400, "An attachment is no longer there. Remove it and add it again.")
     text = text_field(body, "text") if not attached or str(body.get("text") or "").strip() else ""
+    if s["kind"] == "code" and (why := guard.folder_problem(s["cwd"], user["role"] == "owner", home_of(user))):
+        raise HTTPException(403, f"This session's folder can't be used any more: {why}")
     if reason := await meter.check(user):
         raise HTTPException(429, reason)
     if not all(files.get(user["id"], f["id"]) for f in attached):
         raise HTTPException(409, "This message was already sent.")
+    original = body.get("original") if isinstance(body.get("original"), str) else None
+    changed = {}
     if not s["title"]:
-        db.run("UPDATE sessions SET title=? WHERE id=?", title_from(text or attached[0]["name"]), s["id"])
+        changed["title"] = title_from(original or text or attached[0]["name"])
+    if isinstance(body.get("lang"), str):  # the message was rewritten in English: replies come back in its language
+        changed["lang"] = reply_language(body["lang"])
+    if changed:
+        db.run(f"UPDATE sessions SET {', '.join(k + '=?' for k in changed)} WHERE id=?", *changed.values(), s["id"])
         s = db.one("SELECT * FROM sessions WHERE id=?", s["id"])
         hub.send(s["user_id"], {"t": "session", "sid": s["id"], "session": s})
     # Starting Claude takes a moment; progress arrives over the WebSocket.
-    keep(asyncio.create_task(runner.get(s).send(text, attached)))
+    keep(asyncio.create_task(runner.get(s).send(text, attached, original[:200_000] if original else None)))
     return {}
 
 
@@ -342,8 +378,8 @@ async def stop(s=Depends(mine)):
 @app.post("/api/sessions/{sid}/decide")
 def decide(body: dict = Body(), s=Depends(mine)):
     live = runner.live.get(s["id"])
-    if body.get("decision") not in ("allow", "always", "deny"):
-        raise HTTPException(400, "Unknown decision.")
+    if body.get("decision") not in ("allow", "deny"):
+        raise HTTPException(400, "Unknown decision. Each action is allowed once; no permission can be saved.")
     answers = body.get("answers")
     if answers is not None and not isinstance(answers, dict):
         raise HTTPException(400, "Answers must be an object.")
@@ -361,8 +397,8 @@ async def improve(body: dict = Body(), user=Depends(me)):
         if not s:
             raise HTTPException(404, "That session no longer exists.")
         kind = s["kind"]
-    parts = helper.improve(text_field(body, "text", 50_000), user, sid, "chat" if kind == "chat" else "code")
     try:
+        language, parts = await helper.improve(text_field(body, "text", 50_000), user, sid, "chat" if kind == "chat" else "code")
         first = await anext(parts, "")
     except helper.HelperError as e:
         raise HTTPException(502, str(e)) from e
@@ -372,7 +408,8 @@ async def improve(body: dict = Body(), user=Depends(me)):
         async for p in parts:  # an error here cuts the connection, so the page keeps the original text
             yield p
 
-    return StreamingResponse(rest(), media_type="text/plain; charset=utf-8")
+    # The rewrite is always English; the language the person wrote in comes along, so replies can be shown in it.
+    return StreamingResponse(rest(), media_type="text/plain; charset=utf-8", headers={"X-Jak-Lang": language or ""})
 
 
 # ---- attachments -------------------------------------------------------------------------

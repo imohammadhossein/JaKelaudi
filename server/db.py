@@ -50,7 +50,8 @@ DROP TABLE IF EXISTS links;
 
 # Columns added after the first version.
 for _table, _column, _type in (("users", "display", "TEXT NOT NULL DEFAULT ''"), ("users", "active", "INTEGER NOT NULL DEFAULT 1"),
-                               ("sessions", "used_model", "TEXT"), ("sessions", "counted", "TEXT")):
+                               ("sessions", "used_model", "TEXT"), ("sessions", "counted", "TEXT"),
+                               ("sessions", "lang", "TEXT NOT NULL DEFAULT ''")):
     if _column not in {r["name"] for r in con.execute(f"PRAGMA table_info({_table})")}:
         con.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_type}")
 

@@ -8,12 +8,16 @@ import hashlib
 import hmac
 import re
 import secrets
+import shutil
 import tempfile
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 
 from . import db
+
+# By its full path: the service's PATH may hold folders that Claude's tools can write to.
+SSH_KEYGEN = shutil.which("ssh-keygen", path="/usr/bin:/bin") or "/usr/bin/ssh-keygen"
 
 NAMESPACE = "jakelaudi"
 CHALLENGE_TTL = 300
@@ -106,7 +110,7 @@ def take(cid, name):
 
 
 async def _keygen(*args, stdin=b""):
-    p = await asyncio.create_subprocess_exec("ssh-keygen", *args, stdin=asyncio.subprocess.PIPE,
+    p = await asyncio.create_subprocess_exec(SSH_KEYGEN, *args, stdin=asyncio.subprocess.PIPE,
                                              stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         out, _ = await asyncio.wait_for(p.communicate(stdin), 10)
