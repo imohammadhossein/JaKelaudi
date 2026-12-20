@@ -39,20 +39,37 @@ can't open (ECDSA, hardware keys, old PEM files) work through "Sign with a comma
 
 The sidebar has two tabs. **Chat** is an ordinary conversation with Claude: no project folder and no approvals. A chat
 can read its own attachments and search the web, nothing else; it can't run commands or change files. **Coding** is a
-Claude Code session in a project folder, with every tool, and asks before it acts. Both count toward the same limits.
+Claude Code session in a project folder, with every tool. Both count toward the same limits.
 
-The page is navy blue, in a light and a dark mode. It follows the device's setting until someone picks one with the
-theme button next to their name (Auto, Light, Dark); the choice is kept in that browser.
+A coding session's folder is typed in, or picked with **Browse…**, which lists the folders on the server: members see
+only their own projects folder, the owner can go anywhere except the app's data and sign-ins. Naming a new folder
+there creates it when the session starts.
+
+Claude asks before it changes files or runs commands, and each approval is for that one action: nobody can switch to a
+mode that skips the questions or allow something "from now on". Dangerous actions are refused before anyone is asked
+(see Security). Claude may still plan before it acts; approving a plan doesn't loosen anything.
+
+The profile at the top right shows who is signed in and has the theme (Auto, Light, Dark; kept in that browser) and
+Sign out. Settings, for the owner, is at the bottom left.
 
 ## Models
 
 Each session runs on a model you pick, or on **Auto**: the helper, a light model, reads each message and picks the
-cheapest model that fits. The list shows current models from cheapest to dearest with Anthropic's API prices, and how
-much of the 5-hour and weekly limits the account used with each. The prices are in `server/models.py`; a Claude plan
-isn't billed by them.
+cheapest model that fits. Only the newest Haiku, Sonnet and Opus are offered, through Claude Code's aliases, so a new
+version is used as soon as Claude Code knows it; older versions and other models are left out, and a session that was
+set to one moves to Auto. The list shows Anthropic's API prices and how much of your own limits you used with each
+model. The prices are in `server/models.py`; a Claude plan isn't billed by them.
 
-The helper also rewrites a rough request when you press **Improve**. It is Claude Haiku unless Settings names another
-Claude model or an OpenAI-compatible endpoint such as OpenRouter, whose cheapest models are listed there.
+The helper is Claude Haiku unless Settings names another Claude model or an OpenAI-compatible endpoint such as
+OpenRouter, whose cheapest models are listed there.
+
+## Languages
+
+**Improve** rewrites what you typed as a clear prompt in standard English, from any language, and notes the language
+you wrote in. When you send it, Claude works in English and its replies are shown translated into your language, by
+the helper; **Show Claude's English** shows a reply as written, and your own message keeps your words, with the English
+that was sent a click away. The header says "Replies in Persian" (for example) while this is on; click it to stop.
+Writing in English with Improve stops it too. Translations count toward your limits as part of the turn.
 
 ## Attachments
 
@@ -84,7 +101,8 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
 - `server/runner.py`: one real `claude` process per chat or coding session, through the Claude Agent SDK. Approvals
   and questions go to the browser. Idle processes close after 15 minutes and resume on the next message.
 - `server/accounts.py`: watches the accounts file and applies it.
-- `server/helper.py`: the light model: improves prompts and picks models.
+- `server/helper.py`: the light model: improves prompts into English, translates replies and picks models.
+- `server/guard.py`: the safety rules every tool call passes first, and which folders may be project folders.
 - `server/models.py`: the list of models, their prices and each account's use of them.
 - `server/files.py`: attachments.
 - `server/meter.py`: reads the plan's 5-hour and weekly use from Claude and charges each account its part.
@@ -94,7 +112,11 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
 
 ## Limits
 
-A limit of 20% means 20% of the whole plan's window. The plan has one meter, so what it moves by is split
+A limit of 20% means 20% of the whole plan's window, and that share is what the person sees as their 100%: the
+sidebar counts down from 100% left to 0%, so with a 20% limit, using 5% of the plan shows as 25% used and 75% left.
+If the whole plan runs out first, what is left goes down with it. Only the owner also sees the whole plan's use.
+
+The plan has one meter, so what it moves by is split
 equally between the turns running in this app at that moment. If Claude is used elsewhere on the same plan
 during a turn, that use is charged to the turn too, so an account can stop early but not late by that cause.
 Within a turn, the share is split between models by what their tokens cost.
@@ -104,15 +126,29 @@ The usage request is marked experimental by Anthropic and may change with a Clau
 
 ## Security
 
+- Every tool call, approved or not, first goes through the safety rules in `server/guard.py`, which refuse without
+  asking: running anything as another user or as root (sudo, su and the like); controlling the server, its services or
+  processes; disk, firewall, container, package and account tools; scheduling commands; ssh, nc and raw network
+  connections; fetching addresses on the server or its private network; piping downloads into a shell; deleting a
+  whole project, home or system folder; destructive Git commands (force push, `reset --hard`, deleting branches);
+  reading or changing the app's data, the accounts file, the Claude sign-in and other credentials; changing the app's
+  code, Git hooks or Claude Code's settings; writing outside the project folders; and, for members, any other
+  account's folder. Refused calls show as **Blocked** with the reason.
+- Projects can't loosen this: their Claude Code hooks are switched off and the permission modes that skip approvals
+  are disabled.
+- The rules read commands as text; they are not a sandbox. A program Claude writes and then runs can still do what
+  the `claude` user can, so the approval you give for running it is the second lock. Approve only what you understand.
 - The `claude` user has a locked password, no sudo, and can only write to its own folders.
 - `deploy/claude-user.nft` blocks that user from the server's internal services (Redis, Caddy admin, mail, databases).
   It is a fixed list of ports: add new internal services by hand.
-- Accounts are not isolated from each other. All sessions run as the same `claude` user, so anyone who can approve
-  commands can read other people's sessions and the app's data, and use the connected Claude account. Names, keys and
-  limits are put back from the accounts file if someone changes them in the database, but the record of past use is not.
+- Accounts are not fully isolated from each other. All sessions run as the same `claude` user: the rules keep each
+  session out of the app's data and other members' folders, but a program someone approves runs with that user's
+  rights. Names, keys and limits are put back from the accounts file if someone changes them in the database, but the
+  record of past use is not.
 
 ## Tests
 
     .venv/bin/pip install pytest && .venv/bin/python -m pytest tests
 
 These use the real `claude` program with a stubbed model and made-up limits, so they need no account.
+`tests/test_guard.py` checks the safety rules against everyday commands (allowed) and dangerous ones (refused).

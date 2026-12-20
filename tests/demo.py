@@ -22,7 +22,7 @@ from server import meter as m  # noqa: E402
 from tests import stub_api  # noqa: E402
 
 usage_file = home / "usage.json"
-usage_file.write_text(json.dumps({"five_hour": 41.0, "seven_day": 23.0, "per_call": 0.8}))
+usage_file.write_text(json.dumps({"five_hour": 41.0, "seven_day": 23.0, "per_call": 0.3}))
 five, seven = time.time() + 2.4 * 3600, time.time() + 4.2 * 86400
 
 

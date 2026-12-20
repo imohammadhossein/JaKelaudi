@@ -33,7 +33,13 @@ const patch = (p, b) => api("PATCH", p, b).then((r) => r.json());
 DOMPurify.addHook("afterSanitizeAttributes", (n) => {
   if (n.tagName === "A") { n.target = "_blank"; n.rel = "noopener noreferrer"; }
 });
-const md = (text) => h("div", { class: "md", dir: "auto", innerHTML: DOMPurify.sanitize(marked.parse(text, { breaks: true }), { FORBID_TAGS: ["style", "form", "input", "img"] }) });
+function md(text) {
+  const el = h("div", { class: "md", dir: "auto", innerHTML: DOMPurify.sanitize(marked.parse(text, { breaks: true }), { FORBID_TAGS: ["style", "form", "input", "img"] }) });
+  // Each block takes its own direction, so Persian or Arabic reads right to left next to English; code stays left to right.
+  el.querySelectorAll("p, ul, ol, li, h1, h2, h3, h4, h5, h6, blockquote, table, th, td").forEach((b) => b.setAttribute("dir", "auto"));
+  el.querySelectorAll("pre").forEach((b) => b.setAttribute("dir", "ltr"));
+  return el;
+}
 
 const base = (p) => (p || "").replace(/\/+$/, "").split("/").pop();
 const share = (n) => (n > 0 && n < 0.05 ? "<0.1%" : num(n) + "%");
@@ -46,7 +52,6 @@ function when(ts) {
 }
 
 // ---- state -------------------------------------------------------------------------------
-const MODES = { default: "Ask before acting", acceptEdits: "Accept edits", plan: "Plan only" };
 const WINDOWS = { five_hour: "5-hour", seven_day: "Weekly" };
 const SECTIONS = { chat: { tab: "Chat", list: "Chats", fresh: "New chat", title: "New chat" }, code: { tab: "Coding", list: "Coding sessions", fresh: "New session", title: "New session" } };
 const state = {
@@ -55,7 +60,8 @@ const state = {
   open: null,          // the open session row, or null for one that is not created yet
   newModel: "auto",    // the model a not-yet-created session will use
   messages: new Map(), live: { text: "", thinking: "" }, commands: [],
-  drafts: {}, files: {}, before: {},  // per session: message box text, attachments, text before "Improve"
+  drafts: {}, files: {}, before: {}, langs: {},  // per session: message box text, attachments, text before "Improve", the language it was in
+  flipped: new Set(),  // messages shown the other way round: a translated reply in English, or your message as it was sent
 };
 const ui = {};         // long-lived elements
 const catalog = () => state.limits?.catalog || [];
@@ -74,10 +80,16 @@ function applyTheme() {
   const v = theme();
   if (v === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v;
   document.querySelectorAll(".theme-btn").forEach((b) => { b.textContent = THEMES[v]; b.title = "Theme: " + { system: "follows your system", light: "light", dark: "dark" }[v] + ". Click to switch."; b.ariaLabel = b.title; });
+  document.querySelectorAll(".theme-opt").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === v)));
 }
 const nextTheme = () => setTheme({ system: "light", light: "dark", dark: "system" }[theme()]);
 const themeButton = () => h("button", { class: "btn quiet theme-btn", type: "button", onclick: nextTheme }, THEMES[theme()]);
 const modelName = (v) => (v === "auto" ? "Auto" : catalog().find((m) => m.value === v)?.name || v || "Auto");
+// The server counts in shares of the whole plan. Each account sees its own share as 100%: one allowed 20% of the plan
+// that has used 5% of it sees 25% used and 75% left.
+const capOf = (w) => state.limits?.windows?.[w]?.cap;
+const ownPart = (w, x) => { const cap = capOf(w); return cap > 0 ? Math.min(100, Math.max(0, ((x || 0) / cap) * 100)) : 0; };
+const own = (w, x) => share(capOf(w) > 0 ? ownPart(w, x) : x || 0);
 
 // ---- sign-in -----------------------------------------------------------------------------
 async function boot() {
@@ -192,7 +204,13 @@ function connect() {
 }
 
 function onEvent(e) {
-  if (e.t === "limits") { state.limits = e.limits; drawLimits(); drawModel(); return; }
+  if (e.t === "limits") {
+    const caps = (l) => JSON.stringify(Object.values(l?.windows || {}).map((v) => v.cap));
+    const changed = caps(state.limits) !== caps(e.limits);
+    state.limits = e.limits; drawLimits(); drawModel();
+    if (changed) for (const { m } of state.messages.values()) if (m.type === "turn") putMessage(m);  // they are shown as shares of the cap
+    return;
+  }
   if (e.t === "signed_out") { state.user = null; boot(); return; }
   if (e.t === "session") {
     const i = state.sessions.findIndex((s) => s.id === e.sid);
@@ -211,9 +229,10 @@ function onEvent(e) {
   if (e.t === "choosing") { state.choosing = true; drawLive(); }
   if (e.t === "delta") { state.live[e.kind] += e.text; scheduleLive(); }
   if (e.t === "message") {
-    if (e.message.type !== "user") state.choosing = false;
-    if (e.message.type in state.live) state.live[e.message.type] = "";
-    if (["tool", "turn"].includes(e.message.type)) state.live = { text: "", thinking: "" };
+    const fresh = !state.messages.has(e.message.id);  // not an update to one shown already
+    if (fresh && e.message.type !== "user") state.choosing = false;
+    if (fresh && e.message.type in state.live) state.live[e.message.type] = "";
+    if (fresh && ["tool", "turn"].includes(e.message.type)) state.live = { text: "", thinking: "" };
     keepBottom(() => { putMessage(e.message); drawLive(); });
   }
 }
@@ -236,16 +255,37 @@ function build() {
         ui.tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Section" }),
         ui.fresh = h("button", { class: "btn fresh", onclick: fresh })),
       ui.lists, ui.limits,
-      h("div", { class: "who" }, h("span", {}, state.user.name), themeButton(),
-        state.user.role === "owner" && h("button", { class: "btn quiet", onclick: openSettings }, "Settings"),
-        h("button", { class: "btn quiet", onclick: async () => { await post("/logout"); state.user = null; location.hash = ""; boot(); } }, "Sign out"))),
+      state.user.role === "owner" && h("div", { class: "side-foot" }, h("button", { class: "btn quiet", onclick: openSettings }, h("span", { class: "gear", "aria-hidden": "true" }, "⚙"), "Settings"))),
     h("button", { class: "shade", "aria-label": "Close menu", onclick: () => ui.shell.classList.remove("open") }),
     h("main", { class: "main", ondragover: (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); ui.foot.classList.add("drop"); } },
       ondragleave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) ui.foot.classList.remove("drop"); },
       ondrop: (e) => { ui.foot.classList.remove("drop"); if (e.dataTransfer.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files); } } }, ui.offline, ui.banner, ui.head, ui.scroll, ui.foot));
+  buildProfile();
   $app.replaceChildren(ui.shell);
   drawLimits();
 }
+
+// ---- profile: top right, with the theme and signing out ----------------------------------
+const initials = (name) => (name || "?").split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((w) => [...w][0].toUpperCase()).join("") || "?";
+function buildProfile() {
+  const u = state.user, avatar = () => h("span", { class: "avatar", "aria-hidden": "true" }, initials(u.name));
+  ui.profileBtn = h("button", { class: "btn quiet profile-btn", "aria-haspopup": "true", "aria-expanded": "false", "aria-label": `Profile: ${u.name}`, onclick: () => toggleProfile() },
+    avatar(), h("span", { class: "pname" }, u.name), h("span", { class: "caret", "aria-hidden": "true" }, "▾"));
+  ui.profileMenu = h("div", { class: "pmenu", role: "group", "aria-label": "Profile", hidden: true },
+    h("div", { class: "pwho" }, avatar(), h("div", { class: "txt" }, h("span", { class: "name" }, u.name), h("span", { class: "sub" }, `${u.role === "owner" ? "Owner" : "Member"} · ${u.user}`))),
+    h("div", { class: "pgroup" }, h("span", { class: "hint" }, "Theme"),
+      h("div", { class: "seg", role: "group", "aria-label": "Theme" }, Object.entries(THEMES).map(([v, label]) =>
+        h("button", { type: "button", class: "theme-opt", "data-v": v, "aria-pressed": String(theme() === v), onclick: () => setTheme(v) }, label)))),
+    h("button", { class: "btn signout", onclick: signOut }, "Sign out"));
+  ui.profile = h("div", { class: "profile" }, ui.profileBtn, ui.profileMenu);
+}
+function toggleProfile(open = ui.profileMenu.hidden) {
+  ui.profileMenu.hidden = !open; ui.profileBtn.setAttribute("aria-expanded", String(open));
+  if (open) ui.profileMenu.querySelector("[aria-pressed=true]")?.focus();
+}
+async function signOut() { await post("/logout").catch(() => {}); state.user = null; location.hash = ""; boot(); }
+addEventListener("pointerdown", (e) => { if (ui.profileMenu && !ui.profileMenu.hidden && !ui.profile.contains(e.target)) toggleProfile(false); });
+addEventListener("keydown", (e) => { if (e.key === "Escape" && ui.profileMenu && !ui.profileMenu.hidden) { toggleProfile(false); ui.profileBtn.focus(); } });
 
 async function loadSessions() {
   const r = await get("/sessions");
@@ -289,12 +329,13 @@ function drawLimits() {
   const boss = state.user.role === "owner";
   if (out) ui.banner.replaceChildren(boss ? "Claude is not signed in on the server. Run deploy/claude-login.sh there, then " : "Claude is not available yet. Ask the owner.", ...(boss ? [h("button", { class: "btn", onclick: (e) => refreshLimits(e.target) }, "Check again")] : []));
   ui.limits.replaceChildren(...(rows.length ? rows.map(([w, v]) => {
-    const part = v.cap ? Math.min(100, (v.used / v.cap) * 100) : 100;
-    const planOut = v.left < v.cap - v.used - 0.05;
-    return h("div", { class: "meter" + (v.left <= 0 ? " out" : v.left < v.cap * 0.2 ? " low" : ""), title: `Whole plan: ${num(v.plan)}% used by everyone` },
-      h("div", { class: "row" }, h("span", {}, WINDOWS[w]), h("b", {}, `${num(v.left)}% left`)),
-      h("div", { class: "bar" }, h("i", { style: `width:${part}%` })),
-      h("small", {}, planOut ? `The whole plan is ${num(v.plan)}% used` : `${num(v.used)}% of your ${num(v.cap)}% used`),
+    const used = ownPart(w, v.used), left = ownPart(w, v.left);
+    const shared = v.left < v.cap - v.used - 0.05;  // the whole plan runs out before this account's share does
+    return h("div", { class: "meter" + (left <= 0 ? " out" : left < 20 ? " low" : ""), title: boss ? `Your share is ${num(v.cap)}% of the whole plan. The whole plan is ${num(v.plan)}% used by everyone.` : null },
+      h("div", { class: "row" }, h("span", {}, WINDOWS[w]), h("b", {}, `${share(left)} left`)),
+      h("div", { class: "bar", role: "img", "aria-label": `${share(left)} of your ${WINDOWS[w].toLowerCase()} limit left` }, h("i", { style: `width:${left}%` })),
+      h("small", {}, `${share(used)} used` + (shared && !boss ? " · the shared plan is nearly used up" : "")),
+      boss && h("small", { class: "plan" }, `Whole plan ${num(v.plan)}% used`),
       v.resets && v.resets * 1000 > Date.now() && h("small", {}, `Resets ${when(v.resets)}`));
   }) : [h("small", { class: "hint" }, l?.account.error || (out ? "Limits appear once Claude is signed in on the server." : l?.account.signed_in ? "This Claude account has no plan limits to share, so Claude can't be used here." : "Reading limits…"))]));
 }
@@ -334,21 +375,21 @@ async function loadMessages() {
 
 function drawHead() {
   const s = state.open;
-  const pick = (options, value, field, label) => {
-    const all = value in options ? options : { ...options, [value]: value };
-    return h("select", { "aria-label": label, onchange: async (e) => {
-      try { await patch("/sessions/" + s.id, { [field]: e.target.value }); } catch (x) { alert(x.message); drawHead(); }
-    } }, Object.entries(all).map(([v, t]) => h("option", { value: v, selected: v === value }, t)));
-  };
   ui.head.replaceChildren(...[
     h("button", { class: "btn quiet menu-btn", onclick: () => ui.shell.classList.add("open") }, "Menu"),
     h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || SECTIONS[state.section].title), s?.cwd && !inChat() && h("div", { class: "path", title: s.cwd }, s.cwd)),
-    s && !inChat() && pick(MODES, s.mode, "mode", "Permissions"),
-    s && h("button", { class: "btn quiet", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, "Rename"),
-    s && h("button", { class: "btn quiet danger", onclick: async () => {
-      if (confirm(inChat() ? "Delete this chat and its attachments?" : "Delete this session? The conversation and its attachments are removed. Files in the project folder stay.")) await api("DELETE", "/sessions/" + s.id);
-    } }, "Delete"),
-  ].filter(Boolean));
+    h("div", { class: "tools" }, ...[
+      s?.lang && h("button", { class: "tag", title: `Claude’s replies are translated into ${s.lang}. Click to stop and show them as Claude wrote them, in English.`, onclick: async () => {
+        try { state.open = await patch("/sessions/" + s.id, { lang: "English" }); drawHead(); } catch (x) { alert(x.message); }
+      } }, `Replies in ${s.lang}`, h("span", { class: "x", "aria-hidden": "true" }, "×")),
+      s?.mode === "plan" && h("span", { class: "tag", title: "Claude is planning. It changes nothing until you approve its plan." }, "Planning"),
+      s && h("button", { class: "btn quiet", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, "Rename"),
+      s && h("button", { class: "btn quiet danger", onclick: async () => {
+        if (confirm(inChat() ? "Delete this chat and its attachments?" : "Delete this session? The conversation and its attachments are removed. Files in the project folder stay.")) await api("DELETE", "/sessions/" + s.id);
+      } }, "Delete"),
+    ].filter(Boolean)),
+    ui.profile,
+  ]);
 }
 
 function drawEmpty() {
@@ -357,7 +398,7 @@ function drawEmpty() {
     ? h("div", { class: "empty" }, h("h2", {}, `How can I help, ${state.user.name}?`),
       h("p", {}, "Ask anything, or attach pictures and documents to talk about them. Claude can search the web; it doesn’t change any files."))
     : h("div", { class: "empty" }, h("h2", {}, "What should Claude work on?"),
-      h("p", {}, "Claude Code works in the folder below, and asks you before it changes files or runs commands.")));
+      h("p", {}, "Claude Code works in the folder below. It asks you before it changes files or runs commands, and anything dangerous is refused without asking.")));
 }
 
 // ---- transcript --------------------------------------------------------------------------
@@ -377,9 +418,13 @@ function putMessage(m) {
 }
 
 function view(m) {
-  if (m.type === "user") return h("div", { class: "user", dir: "auto" }, m.files?.length > 0 && h("div", { class: "files" }, m.files.map((f) => chip(f))), m.text,
-    m.queued && h("span", { class: "note" }, "Queued until Claude finishes"), m.unsent && h("span", { class: "note" }, "Not sent"));
-  if (m.type === "text") return md(m.text);
+  if (m.type === "user") {
+    const sent = !m.original || state.flipped.has(m.id);
+    return h("div", { class: "user", dir: "auto" }, m.files?.length > 0 && h("div", { class: "files" }, m.files.map((f) => chip(f))), sent ? m.text : m.original,
+      m.original && h("button", { class: "flip", type: "button", onclick: () => flip(m) }, sent ? "Show what you wrote" : "Show the English that was sent"),
+      m.queued && h("span", { class: "note" }, "Queued until Claude finishes"), m.unsent && h("span", { class: "note" }, "Not sent"));
+  }
+  if (m.type === "text") return replyView(m);
   if (m.type === "thinking") return h("details", { class: "think" }, h("summary", {}, "Thinking"), h("div", { dir: "auto" }, m.text));
   if (m.type === "tool") return toolView(m);
   if (m.type === "ask") return m.tool === "AskUserQuestion" ? questionView(m) : askView(m);
@@ -387,11 +432,21 @@ function view(m) {
   if (m.type === "model") return h("div", { class: "turn" }, `Auto chose ${m.name}`, m.why && `: ${m.why}`);
   if (m.type === "turn") {
     const t = m.seconds < 60 ? `${Math.round(m.seconds)}s` : `${Math.floor(m.seconds / 60)}m ${Math.round(m.seconds % 60)}s`;
-    const u = m.used && `used ${num(m.used.five_hour || 0)}% of the 5-hour limit, ${num(m.used.seven_day || 0)}% weekly`;
+    const u = m.used && (m.used.five_hour > 0 || m.used.seven_day > 0) && `used ${own("five_hour", m.used.five_hour)} of your 5-hour limit and ${own("seven_day", m.used.seven_day)} of your weekly limit`;
     return h("div", { class: "turn" }, [m.stopped ? `Stopped after ${t}` : `Done in ${t}`, u].filter(Boolean).join(" · "));
   }
   return h("div");
 }
+
+// A reply is shown in the language the person writes, once translated; the English is a click away.
+function replyView(m) {
+  const english = !m.translated || state.flipped.has(m.id);
+  return h("div", { class: "reply" }, md(english ? m.text : m.translated),
+    m.translated ? h("div", { class: "trans" }, h("button", { class: "flip", type: "button", onclick: () => flip(m) }, english ? `Show in ${m.lang}` : "Show Claude’s English"))
+      : m.translating ? h("div", { class: "trans" }, h("span", { class: "dot running" }), `Translating into ${m.translating}…`)
+        : m.untranslated && h("div", { class: "trans" }, `Not translated: ${m.untranslated}`));
+}
+function flip(m) { if (!state.flipped.delete(m.id)) state.flipped.add(m.id); putMessage(state.messages.get(m.id)?.m || m); }
 
 const ARG = ["file_path", "command", "pattern", "path", "notebook_path", "url", "query", "description", "skill"];
 const argOf = (input) => { const k = ARG.find((x) => typeof input?.[x] === "string"); return k ? local(input[k]) : ""; };
@@ -421,10 +476,12 @@ function inputView(tool, input) {
 function toolView(m) {
   // Questions and plans have their own card.
   if (["AskUserQuestion", "ExitPlanMode"].includes(m.tool)) return h("div", { hidden: true });
-  const status = { running: "Running", waiting: "Needs your approval", done: "", error: "Failed", stopped: "Stopped" }[m.state];
-  return h("details", { class: "tool" + (m.parent ? " child" : "") },
-    h("summary", {}, h("span", { class: "dot " + (["running", "waiting"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), status && h("span", { class: "st " + m.state }, status)),
-    h("div", { class: "body" }, ...inputView(m.tool, m.input), m.result && h("pre", { class: "block" }, m.result)));
+  const status = { running: "Running", waiting: "Needs your approval", done: "", error: "Failed", stopped: "Stopped", blocked: "Blocked" }[m.state];
+  const blocked = m.state === "blocked";  // refused by the server's safety rules before it ran
+  return h("details", { class: "tool" + (m.parent ? " child" : "") + (blocked ? " blocked" : "") },
+    h("summary", {}, h("span", { class: "dot " + (["running", "waiting", "blocked"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), status && h("span", { class: "st " + m.state }, status),
+      blocked && m.result && h("span", { class: "why" }, m.result)),
+    h("div", { class: "body" }, ...inputView(m.tool, m.input), m.result && !blocked && h("pre", { class: "block" }, m.result)));
 }
 
 const SETTLED = { allowed: "You allowed this", always: "You allowed this from now on", denied: "You declined this", expired: "No longer waiting" };
@@ -448,7 +505,6 @@ function askView(m) {
     m.reason && h("div", { class: "hint" }, m.reason),
     h("div", { class: "acts" },
       h("button", { class: "btn primary", onclick: () => decide(m, { decision: "allow" }, el) }, plan ? "Approve plan" : "Allow once"),
-      m.can_remember && !plan && h("button", { class: "btn", onclick: () => decide(m, { decision: "always" }, el) }, "Always allow"),
       h("button", { class: "btn", onclick: () => decide(m, { decision: "deny", note: note.value }, el) }, plan ? "Keep planning" : "Decline"), note));
   return el;
 }
@@ -501,8 +557,8 @@ function drawFoot(rebuild) {
     ui.stop = h("button", { class: "btn", onclick: () => post(`/sessions/${state.open.id}/stop`).catch((x) => fail(x)) }, "Stop");
     ui.send = h("button", { class: "btn primary", onclick: send }, "Send");
     const chooser = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { addFiles(chooser.files); chooser.value = ""; } });
-    ui.improve = h("button", { class: "btn quiet", title: inChat() ? "Rewrite this message more clearly. You can check it before sending." : "Rewrite this as a clearer prompt. You can check it before sending.", onclick: improve }, "Improve");
-    ui.undo = h("button", { class: "btn quiet", onclick: () => { setText(state.before[key]); delete state.before[key]; drawFoot(); } }, "Use my words");
+    ui.improve = h("button", { class: "btn quiet", title: (inChat() ? "Rewrite this message in clear English." : "Rewrite this as a clear English prompt.") + " Write in any language: replies come back in yours. You can check it before sending.", onclick: improve }, "Improve");
+    ui.undo = h("button", { class: "btn quiet", onclick: () => { setText(state.before[key]); delete state.before[key]; delete state.langs[key]; drawFoot(); } }, "Use my words");
     ui.model = h("button", { class: "btn quiet", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleModels });
     ui.models = h("div", { class: "cmds models", role: "menu", hidden: true });
     ui.cmds = h("div", { class: "cmds", role: "listbox", hidden: true });
@@ -514,7 +570,8 @@ function drawFoot(rebuild) {
     if (matchMedia("(min-width: 821px)").matches) ui.input.focus();
   }
   const text = ui.input.value.trim(), files = state.files[key] || [];
-  if (!ui.hint.classList.contains("error")) ui.hint.textContent = ui.improving ? "Rewriting…" : busy ? "A message now waits in line" : "";
+  const lang = key in state.before && state.langs[key];
+  if (!ui.hint.classList.contains("error")) ui.hint.textContent = ui.improving ? "Rewriting in English…" : busy ? "A message now waits in line" : lang && lang !== "English" ? `Replies will be shown in ${lang}` : "";
   ui.stop.hidden = !busy;
   ui.improve.hidden = key in state.before;
   ui.undo.hidden = !(key in state.before) || !!ui.improving;
@@ -571,18 +628,17 @@ function modelRow(m, used, checked, choose) {
   return h("button", { type: "button", class: "mrow", role: "menuitemradio", "aria-checked": String(checked), onclick: choose, title: used ? `${Math.round(used.tokens).toLocaleString()} tokens this week` : "Not used this week" },
     h("span", { class: "txt" }, h("span", { class: "name" }, m.name), m.about && h("span", { class: "sub" }, m.about)), h("span", {}, price), ...m.cells(used));
 }
-const planCells = (u) => [h("span", {}, share(u?.five_hour || 0)), h("span", {}, share(u?.seven_day || 0))];
+const ownCells = (u) => [h("span", {}, own("five_hour", u?.five_hour)), h("span", {}, own("seven_day", u?.seven_day))];
 
 function drawModels() {
   const s = state.open, value = s ? s.model : state.newModel, used = state.limits?.models || {};
-  const row = (m) => modelRow({ ...m, cells: planCells }, used[m.id], m.value === value, () => setModel(m.value));
-  const now = catalog().filter((m) => !m.older), older = catalog().filter((m) => m.older), wasOpen = ui.models.querySelector("details")?.open;
+  const row = (m) => modelRow({ ...m, cells: ownCells }, used[m.id], m.value === value, () => setModel(m.value));
+  const now = catalog();
   ui.models.replaceChildren(
     h("button", { type: "button", class: "auto", role: "menuitemradio", "aria-checked": String(value === "auto"), onclick: () => setModel("auto") }, h("span", { class: "name" }, "Auto"), h("span", { class: "sub" }, "A light model picks the cheapest one that fits each message")),
     h("div", { class: "mrow mhead" }, h("span", {}, "Cheapest first"), h("span", {}, "In / out"), h("span", {}, "5-hour"), h("span", {}, "Weekly")),
     ...(now.length ? now.map(row) : [h("p", { class: "hint" }, "The list appears once Claude has answered.")]),
-    ...(older.length ? [h("details", { open: wasOpen || older.some((m) => m.value === value) }, h("summary", {}, "Older models"), ...older.map(row))] : []),
-    h("p", { class: "hint" }, "In / out is Claude’s API price per million tokens. Your plan isn’t billed by it, but dearer models use the plan up faster. The percentages are what you used of the whole plan with each model."));
+    h("p", { class: "hint" }, "The newest Haiku, Sonnet and Opus. In / out is Claude’s API price per million tokens: your plan isn’t billed by it, but dearer models use your limits up faster. The percentages are how much of your own limits you used with each model."));
 }
 
 function toggleModels() {
@@ -611,15 +667,16 @@ async function setModel(value) {
 // ---- rewriting the prompt
 async function improve() {
   const key = ui.footKey, box = ui.input, own = box.value;
-  state.before[key] = own; ui.improving = true; box.readOnly = true; drawFoot();
+  state.before[key] = own; delete state.langs[key]; ui.improving = true; box.readOnly = true; drawFoot();
   let text = "";
   try {
     const r = await api("POST", "/improve", { text: own, session: state.open?.id ?? null, kind: inChat() ? "chat" : "code" });
+    if (r.headers.get("x-jak-lang")) state.langs[key] = r.headers.get("x-jak-lang");
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     for (let x; !(x = await reader.read()).done;) { text += x.value; state.drafts[key] = box.value = text; if (box === ui.input) size(); }
     if (!text.trim()) throw new Error("The helper sent back nothing.");
   } catch (x) {
-    state.drafts[key] = box.value = own; delete state.before[key];
+    state.drafts[key] = box.value = own; delete state.before[key]; delete state.langs[key];
     fail(x instanceof TypeError ? new Error("The rewrite was cut off, so your text is unchanged.") : x);
   }
   ui.improving = false; box.readOnly = false;
@@ -631,16 +688,73 @@ function size() { ui.input.style.height = "auto"; ui.input.style.height = Math.m
 function fail(x) { ui.hint.className = "error"; ui.hint.textContent = x.message; setTimeout(() => { ui.hint.className = "hint"; drawFoot(); }, 8000); }
 
 function setupRow(cwd = "main") {
-  const folders = [...new Set(state.sessions.filter((s) => s.cwd).map((s) => s.cwd))];
-  const select = (name, options, value) => h("select", { name }, Object.entries(options).map(([v, t]) => h("option", { value: v, selected: v === value }, t)));
-  return h("div", { class: "setup" },
-    h("label", { class: "field" }, "Project folder", h("input", { name: "cwd", value: cwd, list: "folders", spellcheck: false, title: `A name is created inside ${state.home}` }), h("datalist", { id: "folders" }, folders.map((f) => h("option", { value: f })))),
-    h("label", { class: "field" }, "Permissions", select("mode", MODES)));
+  const folders = [...new Set(state.sessions.filter((s) => kindOf(s) === "code" && s.cwd).map((s) => s.cwd))];
+  const input = h("input", { id: "cwd", name: "cwd", value: cwd, list: "folders", spellcheck: false, autocapitalize: "none", title: `A name is created inside ${state.home}` });
+  return h("div", { class: "setup" }, h("label", { for: "cwd" }, "Project folder"),
+    h("div", { class: "pick" }, input, h("button", { class: "btn", type: "button", onclick: () => browse(input) }, "Browse…")),
+    h("datalist", { id: "folders" }, folders.map((f) => h("option", { value: f }))));
 }
-const readSetup = (el) => Object.fromEntries(["cwd", "mode"].map((n) => [n, el.querySelector(`[name=${n}]`).value]));
+const readSetup = (el) => ({ cwd: el.querySelector("[name=cwd]").value });
+
+// Pick a folder on the server. Members see their own projects only; the app's data and sign-ins are never listed.
+const folderIcon = () => h("span", { class: "ficon", "aria-hidden": "true" });
+async function browse(input) {
+  let at = null;
+  const join = (a, b) => a.replace(/\/+$/, "") + "/" + b;
+  const typed = input.value.trim(), start = !typed ? "" : typed.startsWith("/") || typed.startsWith("~") ? typed : join(state.home, typed);
+  const crumbs = h("nav", { class: "crumbs", "aria-label": "Folder" });
+  const list = h("div", { class: "folders" });
+  const problem = h("p", { class: "hint" });
+  const err = h("p", { class: "error", role: "alert" });
+  const name = h("input", { placeholder: "New folder inside this one (optional)", "aria-label": "New folder name", spellcheck: false, autocapitalize: "none",
+    oninput: () => sync(), onkeydown: (e) => { if (e.key === "Enter" && !use.disabled) use.click(); } });
+  const use = h("button", { class: "btn primary", onclick: () => {
+    const path = name.value.trim() ? join(at.path, name.value.trim()) : at.path;
+    input.value = path.startsWith(at.home + "/") ? path.slice(at.home.length + 1) : path;
+    d.close();
+  } }, "Use this folder");
+  const badName = (n) => (/[\/\\]/.test(n) || n === "." || n === ".." ? "A folder name can’t contain / or be . or .." : "");
+  function sync() {
+    const n = name.value.trim(), bad = n && badName(n);
+    err.textContent = bad || "";
+    use.textContent = n ? "Use new folder" : "Use this folder";
+    use.disabled = !at || !!bad || (!n && !!at.problem);
+  }
+  async function go(path) {
+    try { at = await get("/folders?path=" + encodeURIComponent(path)); name.value = ""; err.textContent = ""; }
+    catch (x) {
+      if (!at && path) return go("");  // where it pointed isn't there (yet): start in the projects folder
+      err.textContent = x.message;
+      if (!at) return;
+    }
+    const inHome = at.path === at.home || at.path.startsWith(at.home + "/");
+    const root = inHome ? at.home : "/", rest = at.path.slice(root.length).split("/").filter(Boolean);
+    const steps = [[inHome ? "Your projects" : "/", root], ...rest.map((n, i) => [n, join(root, rest.slice(0, i + 1).join("/"))])];
+    crumbs.replaceChildren(...steps.flatMap(([label, p], i) => [i > 0 && h("span", { class: "sep", "aria-hidden": "true" }, "›"),
+      i === steps.length - 1 ? h("b", { "aria-current": "location" }, label) : h("button", { type: "button", class: "btn quiet", onclick: () => go(p) }, label)]).filter(Boolean));
+    list.replaceChildren(...(!inHome ? [h("button", { type: "button", class: "folder up", onclick: () => go(at.home) }, h("span", { class: "uparrow", "aria-hidden": "true" }, "⌂"), "Back to your projects")] : []),
+      ...(at.up ? [h("button", { type: "button", class: "folder up", onclick: () => go(at.up) }, h("span", { class: "uparrow", "aria-hidden": "true" }, "↑"), "Up one folder")] : []),
+      ...at.folders.map((f) => h("button", { type: "button", class: "folder", onclick: () => go(join(at.path, f)) }, folderIcon(), f)),
+      ...(!at.folders.length ? [h("p", { class: "hint" }, "No folders inside this one.")] : []),
+      ...(at.more ? [h("p", { class: "hint" }, "Only the first 500 folders are listed.")] : []));
+    problem.textContent = at.problem || "";
+    problem.className = at.problem ? "error" : "hint";
+    list.scrollTop = 0;
+    sync();
+  }
+  const d = dialog(h("h2", {}, "Choose a project folder"),
+    h("p", { class: "hint" }, "Claude Code works in the folder you pick. Open a folder to go inside it, or name a new one; it is created when the session starts."),
+    crumbs, list, problem, name, err,
+    h("div", { class: "acts" }, h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), use));
+  use.disabled = true;
+  await go(start);
+  list.querySelector("button")?.focus();
+}
 
 async function send() {
   const text = ui.input.value.trim(), key = ui.footKey, files = state.files[key] || [];
+  // A message rewritten in English carries the person's own words and their language, so replies come back in it.
+  const rewritten = key in state.before ? { original: state.before[key], ...(state.langs[key] ? { lang: state.langs[key] } : {}) } : {};
   drawFoot();
   if (ui.send.disabled) return;
   ui.sending = true; drawFoot();
@@ -650,11 +764,11 @@ async function send() {
       const kind = state.section;
       s = await post("/sessions", { kind, model: state.newModel, ...(kind === "code" ? readSetup(ui.setup) : {}) });
       // The message moves to the new session's box until it is accepted.
-      for (const part of ["drafts", "files", "before"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
+      for (const part of ["drafts", "files", "before", "langs"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
       await openNew(s);
     }
-    await post(`/sessions/${s.id}/messages`, { text, files: files.map((f) => f.id) });
-    for (const part of ["drafts", "files", "before"]) delete state[part][s.id];
+    await post(`/sessions/${s.id}/messages`, { text, files: files.map((f) => f.id), ...rewritten });
+    for (const part of ["drafts", "files", "before", "langs"]) delete state[part][s.id];
     if (ui.footKey === s.id) { ui.input.value = ""; size(); drawFiles(); ui.scroll.scrollTop = ui.scroll.scrollHeight; }
   } catch (x) { fail(x); }
   ui.sending = false; drawFoot();
@@ -698,7 +812,7 @@ async function openSettings() {
   const val = (name) => d.querySelector(`[name=${name}]`).value;
   const field = (label, name, props = {}) => h("label", { class: "field" }, label, h("input", { name, value: s[name] || "", ...props }));
   const choose = (label, name, options) => h("label", { class: "field" }, label, h("select", { name, onchange: sync }, Object.entries(s[name] in options ? options : { ...options, [s[name]]: s[name] }).map(([v, t]) => h("option", { value: v, selected: v === s[name] }, t))));
-  const claude = Object.fromEntries(catalog().filter((m) => !m.older).map((m) => [m.value, m.name + (m.price ? ` (${usd(m.price[0])} / ${usd(m.price[1])})` : "")]));
+  const claude = Object.fromEntries(catalog().map((m) => [m.value, m.name + (m.price ? ` (${usd(m.price[0])} / ${usd(m.price[1])})` : "")]));
   const viaClaude = h("div", { class: "stack" }, choose("Helper model, cheapest first", "helper_claude_model", claude), h("p", { class: "hint" }, "Its use counts toward your limits."));
   const list = h("div", { class: "models", role: "menu", "aria-label": "Cheapest models" });
   const viaRouter = h("div", { class: "stack" },

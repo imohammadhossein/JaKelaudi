@@ -11,7 +11,8 @@ WorkingDirectory=/opt/jakelaudi
 # "+" runs this one step as root: it limits what the claude user can reach on this machine.
 ExecStartPre=+/usr/sbin/nft -f /opt/jakelaudi/claude-user.nft
 ExecStart=/opt/jakelaudi/.venv/bin/uvicorn server.app:app --host 127.0.0.1 --port 8455 --no-access-log
-Environment=HOME=/home/claude PATH=/home/claude/.local/bin:/usr/local/bin:/usr/bin:/bin
+# The system's folders first: ~/.local/bin is the claude user's own, so nothing there may stand in for a system program.
+Environment=HOME=/home/claude PATH=/usr/local/bin:/usr/bin:/bin:/home/claude/.local/bin
 Environment=JAK_DATA=/var/lib/jakelaudi JAK_WORKSPACES=/home/claude/projects JAK_USERS=/etc/jakelaudi/users.json
 Environment=DISABLE_AUTOUPDATER=1 PYTHONUNBUFFERED=1
 StateDirectory=jakelaudi

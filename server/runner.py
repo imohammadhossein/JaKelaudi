@@ -10,19 +10,22 @@ import uuid
 from pathlib import Path
 
 from claude_agent_sdk import (
-    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, PermissionResultAllow, PermissionResultDeny,
+    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultAllow, PermissionResultDeny,
     RateLimitEvent, ResultMessage, StreamEvent, SystemMessage, TextBlock, ThinkingBlock, ToolResultBlock,
     ToolUseBlock, UserMessage,
 )
 
-from . import db, files, helper, models
-from .config import CLAUDE_BIN
+from . import db, files, guard, helper, models
+from .config import CLAUDE_BIN, WORKSPACES
 from .hub import hub
 from .meter import meter
 
 log = logging.getLogger("jak.runner")
 IDLE_CLOSE = 15 * 60
-MODES = ("default", "acceptEdits", "plan")
+MODES = ("default", "plan")  # fixed: Claude asks before acting; it may plan on its own, which changes nothing
+# Repositories' own hooks run commands, and nobody may turn the permission checks off.
+SAFE_SETTINGS = json.dumps({"disableAllHooks": True, "permissions": {"disableBypassPermissionsMode": "disable"}})
+REFUSED = "Refused by this server's safety rules: {why} Don't try another way to do it; tell the person what was refused and why."
 RESULT_LIMIT = 20_000
 CHAT_TOOLS = ["Read", "WebSearch", "WebFetch"]
 CHAT_PROMPT = """You are Claude, made by Anthropic, chatting with {name} through a web app called JaKelaudi. \
@@ -60,6 +63,9 @@ class Live:
         self.queue = []           # message rows waiting for the running turn
         self.pending = {}         # message id -> (future, context, input)
         self.tools = {}           # tool_use id -> message id
+        self.blocked = {}         # tool_use id -> why the safety rules refused it
+        self.translations = {}    # turn -> translations still running
+        self.translating = asyncio.Semaphore(2)
         self.commands = []
         self.stderr = []
         self.last_used = time.time()
@@ -87,10 +93,12 @@ class Live:
 
     # ---- sending -------------------------------------------------------------------------
 
-    async def send(self, text, attached=()):
+    async def send(self, text, attached=(), original=None):
         self.last_used = time.time()
         files.attach(self.sid, attached)
         data = {"text": text, "files": [files.public(r) for r in attached]}
+        if original and original.strip() != text.strip():
+            data["original"] = original  # the person's own words, before they were rewritten in English
         if self.turn:
             self.queue.append(self.add("user", **data, queued=True))
             return
@@ -104,6 +112,9 @@ class Live:
         try:
             async with self.lock:
                 model = db.one("SELECT model FROM sessions WHERE id=?", self.sid)["model"]
+                if model != "auto" and models.catalog() and not models.find(model):
+                    model = "auto"  # picked when older models were still offered: only the newest are used now
+                    self.set(model=model)
                 if model != "auto":
                     await self.use(model)
                 await asyncio.gather(self.connect(), meter.begin(self.turn, self.uid))
@@ -160,12 +171,14 @@ class Live:
         if self.kind == "chat":
             user = db.one("SELECT name, display FROM users WHERE id=?", self.uid) or {}
             setup = dict(system_prompt=CHAT_PROMPT.format(name=user.get("display") or user.get("name") or "a person"),
-                         tools=CHAT_TOOLS, allowed_tools=["WebSearch", "WebFetch"], setting_sources=[], permission_mode="default")
+                         tools=CHAT_TOOLS, allowed_tools=["WebSearch", "WebFetch"], setting_sources=[])
         else:
             setup = dict(system_prompt={"type": "preset", "preset": "claude_code"}, tools={"type": "preset", "preset": "claude_code"},
-                         setting_sources=["user", "project", "local"], permission_mode=s["mode"])
+                         setting_sources=["user", "project", "local"])
         options = ClaudeAgentOptions(
             cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], model=s["used_model"], add_dirs=[files.folder(self.sid)],
+            permission_mode="default", settings=SAFE_SETTINGS,
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[self.screen], on_failure="block")]},
             include_partial_messages=True, can_use_tool=self.ask, stderr=self.stderr.append, **setup,
         )
         error = None
@@ -252,20 +265,25 @@ class Live:
                     continue  # a subagent's own words; its tool calls are shown
                 elif isinstance(b, TextBlock) and b.text.strip():
                     self.spoke = True
-                    self.add("text", text=b.text, error=m.error)
+                    self.translate(self.add("text", text=b.text, error=m.error))
                 elif isinstance(b, ThinkingBlock) and b.thinking.strip():
                     self.add("thinking", text=b.thinking)
         elif isinstance(m, UserMessage) and isinstance(m.content, list):
             for b in m.content:
                 if isinstance(b, ToolResultBlock) and b.tool_use_id in self.tools:
-                    self.patch(self.tools.pop(b.tool_use_id), result=result_text(b.content),
-                               state="error" if b.is_error else "done")
+                    why = self.blocked.pop(b.tool_use_id, None)
+                    self.patch(self.tools.pop(b.tool_use_id), result=why or result_text(b.content),
+                               state="blocked" if why else "error" if b.is_error else "done")
         elif isinstance(m, SystemMessage) and m.subtype in ("init", "status"):
             fields = {}
             if m.subtype == "init" and m.data.get("session_id"):
                 fields["claude_id"] = m.data["session_id"]
-            if m.data.get("permissionMode") in MODES:  # approving a plan leaves plan mode
-                fields["mode"] = m.data["permissionMode"]
+            mode = m.data.get("permissionMode")
+            if mode in MODES:  # approving a plan leaves plan mode
+                fields["mode"] = mode
+            elif mode and self.client:  # nothing may loosen the checks, whatever a plan's approval asked for
+                asyncio.create_task(self.client.set_permission_mode("default"))
+                fields["mode"] = "default"
             if fields:
                 self.set(**fields)
         elif isinstance(m, RateLimitEvent) and m.rate_limit_info.status == "rejected":
@@ -284,6 +302,7 @@ class Live:
         for mid in self.tools.values():
             self.patch(mid, state="stopped")
         self.tools.clear()
+        self.blocked.clear()
         cost = None
         if result:
             # Reported as a running total that survives resume, so keep the last one to subtract.
@@ -299,6 +318,8 @@ class Live:
         asyncio.create_task(self.settle(turn, msg["id"]))
 
     async def settle(self, turn, message_id):
+        # Translations belong to the turn: it stays on the meter until they are done.
+        await asyncio.gather(*self.translations.pop(turn, ()), return_exceptions=True)
         used = await meter.end(turn)
         self.patch(message_id, used=used)
         if self.queue and not self.turn:
@@ -314,16 +335,56 @@ class Live:
             self.patch(msg["id"], queued=False)
             await self.start(msg)
 
+    # ---- translating replies -------------------------------------------------------------
+
+    def translate(self, msg):
+        """In a session whose person writes another language, show Claude's English replies in that language too."""
+        lang = (db.one("SELECT lang FROM sessions WHERE id=?", self.sid) or {}).get("lang")
+        if not lang or not self.turn or helper.foreign_script(msg["text"]):  # already in a language like the person's
+            return
+        self.patch(msg["id"], translating=lang)
+        task = asyncio.create_task(self.translated(msg["id"], msg["text"], lang, self.turn))
+        self.translations.setdefault(self.turn, set()).add(task)
+
+    async def translated(self, message_id, text, lang, turn):
+        try:
+            async with self.translating:
+                out = await helper.translate(text, lang, self.uid, self.sid, turn)
+            self.patch(message_id, translated=out, lang=lang, translating=None)
+        except Exception as e:
+            log.warning("session %s: translation failed: %r", self.sid, e)
+            self.patch(message_id, translating=None, untranslated=str(e)[:300] or "The helper failed.")
+
     # ---- permissions ---------------------------------------------------------------------
+
+    def context(self):
+        s = db.one("SELECT cwd FROM sessions WHERE id=?", self.sid)
+        u = db.one("SELECT name, role FROM users WHERE id=?", self.uid) or {}
+        return guard.Context(owner=u.get("role") == "owner", home=guard.resolve(WORKSPACES / u.get("name", "-")),
+                             cwd=guard.resolve(s["cwd"]), files=guard.resolve(files.folder(self.sid)))
+
+    async def screen(self, data, tool_use_id, _context):
+        """Runs before every tool call, approved or not, subagents' included."""
+        tool = data.get("tool_name") or ""
+        why = guard.check(tool, data.get("tool_input") or {}, self.context())
+        if not why:
+            return {}
+        self.blocked[data.get("tool_use_id") or tool_use_id] = why
+        log.info("session %s: refused %s: %s", self.sid, tool, why)
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": REFUSED.format(why=why)}}
 
     async def ask(self, tool, input_, ctx):
         """Called by Claude Code whenever it wants the person's approval."""
         if self.kind == "chat":
             # A chat may only read its own attachments; it never asks the person about tools.
             return PermissionResultDeny(message="In a chat you can only read the attached files and search the web.")
+        if why := guard.check(tool, input_, self.context()):  # the hook has refused it already; this is a second lock
+            self.blocked[ctx.tool_use_id] = why
+            return PermissionResultDeny(message=REFUSED.format(why=why))
         future = asyncio.get_running_loop().create_future()
         msg = self.add("ask", tool=tool, input=input_, title=ctx.title, reason=ctx.decision_reason,
-                       description=ctx.description, can_remember=bool(ctx.suggestions), state="waiting")
+                       description=ctx.description, state="waiting")
         self.pending[msg["id"]] = (future, ctx, input_)
         self.set(status="waiting")
         self.mark(ctx.tool_use_id, "waiting")
@@ -348,11 +409,10 @@ class Live:
         if decision == "deny":
             result = PermissionResultDeny(message=note or "The user declined this action.")
         else:
+            # Allowed once only: no rule is saved, so the next call is asked about and checked again.
             updated = {**input_, "answers": answers} if answers is not None else input_
-            result = PermissionResultAllow(
-                updated_input=updated, updated_permissions=ctx.suggestions if decision == "always" else None)
-        self.patch(message_id, state={"deny": "denied", "always": "always"}.get(decision, "allowed"),
-                   answers=answers, note=note)
+            result = PermissionResultAllow(updated_input=updated)
+        self.patch(message_id, state="denied" if decision == "deny" else "allowed", answers=answers, note=note)
         future.set_result(result)
         return True
 
@@ -400,6 +460,7 @@ class Runner:
     @staticmethod
     def recover():
         """After a restart nothing is running any more; say so instead of showing it as busy."""
+        db.run("UPDATE sessions SET mode='default' WHERE mode!='default'")  # a restarted session starts asking again
         for s in db.all("SELECT id FROM sessions WHERE status!='idle'"):
             db.add_message(s["id"], "notice", {"level": "error", "text": "The app restarted while this was running. Send a message to continue."})
             db.run("UPDATE sessions SET status='idle' WHERE id=?", s["id"])

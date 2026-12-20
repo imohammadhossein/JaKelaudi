@@ -5,14 +5,11 @@ from collections import defaultdict
 
 from . import db
 
+# Only these are offered, each in its newest version: Claude Code's aliases always point at the newest one.
+FAMILIES = ("haiku", "sonnet", "opus")
 # US dollars per million tokens (input, output), from Anthropic's price list, December 2026. A Claude plan is not
 # billed by these, but they show how fast each model uses the plan up.
-PRICES = {
-    "claude-haiku-5-5": (0.10, 0.50), "claude-haiku-4-5": (1, 5),
-    "claude-sonnet-5-5": (2, 10), "claude-sonnet-5": (2, 10), "claude-sonnet-4-6": (3, 15),
-    "claude-opus-5-5": (4, 20), "claude-opus-5": (5, 25), "claude-opus-4-8": (5, 25), "claude-opus-4-7": (5, 25), "claude-opus-4-6": (5, 25),
-    "claude-fable-5-2": (8, 40), "claude-fable-5-1": (10, 50), "claude-fable-5": (10, 50),
-}
+PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2, 10), "claude-opus-5-5": (4, 20)}
 
 
 def base_id(model):
@@ -37,10 +34,20 @@ def store(listed):
         db.set_setting("models", rows)
 
 
+def family(m):
+    return next((f for f in FAMILIES if m["value"] == f or f"-{f}-" in f"-{m['id']}-"), None)
+
+
 def catalog():
-    """Cheapest first; current models before older ones."""
-    rows = [{**m, "price": PRICES.get(m["id"])} for m in db.setting("models") or []]
-    rows.sort(key=lambda m: (m["older"], sum(m["price"]) if m["price"] else 1e9))
+    """The newest Haiku, Sonnet and Opus this sign-in may use, cheapest first. Older versions and other models are left out."""
+    newest = {}
+    for m in db.setting("models") or []:
+        f = family(m)
+        # The bare alias ("opus") is the newest version; with an API key the list may name full ids instead.
+        if f and not m["older"] and (f not in newest or m["value"] == f):
+            newest[f] = m
+    rows = [{**m, "price": PRICES.get(m["id"])} for m in newest.values()]
+    rows.sort(key=lambda m: sum(m["price"]) if m["price"] else FAMILIES.index(family(m)) + 1e6)
     return rows
 
 

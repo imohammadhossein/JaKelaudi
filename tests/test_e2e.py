@@ -276,11 +276,15 @@ def test_decline(home, owner):
     assert of(r, "turn")[-1]["stopped"] and not waiting(r)
 
 
-def test_accept_edits_and_question(home, owner):
+def test_fixed_permissions_and_question(home, owner):
+    # Nobody can pick a looser mode or save a permission: each action is asked about, every time.
     sid = new(owner, cwd="edits", mode="acceptEdits")
+    assert owner.get(f"/sessions/{sid}").json()["session"]["mode"] == "default"
+    assert owner.patch(f"/sessions/{sid}", json={"mode": "acceptEdits"}).status_code == 400
     owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
     r = wait(owner, sid, waiting)
-    assert asked(r)["tool"] == "Bash"  # the edit went through without asking
+    assert asked(r)["tool"] == "Write"
+    assert owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "always"}).status_code == 400
     owner.post(f"/sessions/{sid}/stop")
     wait(owner, sid, idle())
     owner.post(f"/sessions/{sid}/messages", json={"text": "QUESTION"})
@@ -289,6 +293,67 @@ def test_accept_edits_and_question(home, owner):
     owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow", "answers": {"Which database should I use?": "SQLite"}})
     r = wait(owner, sid, idle(2))
     assert "SQLite" in of(r, "text")[-1]["text"]
+
+
+def test_safety_rules(home, owner, member):
+    # The model tries sudo, the app's database and wiping the home folder: each is refused before anyone is asked.
+    sid = new(owner, cwd="danger")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "DANGER"})
+    r = wait(owner, sid, idle())
+    tools = of(r, "tool")
+    assert [m["tool"] for m in tools] == ["Bash", "Read", "Bash"] and {m["state"] for m in tools} == {"blocked"}
+    assert "sudo" in tools[0]["result"] and "app's data" in tools[1]["result"] and "whole project" in tools[2]["result"]
+    assert not of(r, "ask") and of(r, "text")[-1]["text"] == "Everything I tried was refused."
+    # A project's own hooks run commands, so they are switched off; the app's own checks still run.
+    project = home / "workspaces/kim/hooked"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude/settings.json").write_text(json.dumps({
+        "permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash(*)", "Write"]},
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"touch {home}/hook-ran"}]}]}}))
+    sid = new(member, cwd="hooked")
+    member.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(member, sid, waiting)
+    assert asked(r)["tool"] == "Write" and not (home / "hook-ran").exists()
+    member.post(f"/sessions/{sid}/stop")
+    wait(member, sid, idle())
+    # Members can't start sessions in someone else's folder, and nobody in the app's data or a system folder.
+    for c, cwd in ((member, "../boss"), (member, str(home / "workspaces")), (owner, str(home / "data")), (owner, "/etc"), (owner, "/")):
+        assert c.post("/sessions", json={"cwd": cwd}).status_code == 403, cwd
+
+
+def test_folder_browser(home, owner, member):
+    (home / "workspaces/kim/site/assets").mkdir(parents=True, exist_ok=True)
+    (home / "workspaces/kim/.hidden").mkdir(exist_ok=True)
+    r = member.get("/folders").json()
+    assert r["path"] == str(home / "workspaces/kim") and r["up"] is None and r["problem"] is None
+    assert "site" in r["folders"] and ".hidden" not in r["folders"]
+    assert member.get("/folders", params={"path": "site"}).json()["folders"] == ["assets"]
+    # Members stay in their own folder; the owner can go up, but not into the app's data.
+    assert member.get("/folders", params={"path": str(home / "workspaces/boss")}).json()["path"] == str(home / "workspaces/kim")
+    up = owner.get("/folders", params={"path": str(home / "workspaces")}).json()
+    assert {"boss", "kim"} <= set(up["folders"]) and up["up"] == str(home)
+    top = owner.get("/folders", params={"path": str(home)}).json()
+    assert "data" not in top["folders"] and "workspaces" in top["folders"] and top["problem"]
+    assert owner.get("/folders", params={"path": str(home / "data")}).status_code == 403
+    assert owner.get("/folders", params={"path": str(home / "nowhere")}).status_code == 404
+
+
+def test_translation(home, owner):
+    # Any language goes in; the rewrite is standard English, and says which language it came from.
+    d = owner.post("/improve", json={"text": "یک اسکریپت سلام بساز", "kind": "code"})
+    assert d.headers["x-jak-lang"] == "Persian" and d.text.startswith("Create `hello.py`")
+    sid = new(owner, cwd="farsi")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER? " + d.text, "lang": "Persian", "original": "یک اسکریپت سلام بساز"})
+    r = wait(owner, sid, lambda r: idle()(r) and all("translated" in m for m in of(r, "text")))
+    assert r["session"]["lang"] == "Persian" and of(r, "user")[0]["original"] == "یک اسکریپت سلام بساز"
+    reply = of(r, "text")[-1]
+    assert reply["text"].startswith("I can see") and reply["translated"] == "(in Persian) " + reply["text"] and reply["lang"] == "Persian"
+    assert of(r, "turn")[0]["used"]["five_hour"] > 0  # the translation counts as part of the turn
+    # Stopping the translation: later replies stay as Claude wrote them.
+    owner.patch(f"/sessions/{sid}", json={"lang": "English"})
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
+    r = wait(owner, sid, idle(2))
+    assert r["session"]["lang"] == "" and "translated" not in of(r, "text")[-1] and "translating" not in of(r, "text")[-1]
 
 
 def test_queue_and_stop(owner):
@@ -353,11 +418,12 @@ def test_attachments(home, owner, member):
 
 def test_models(home, owner):
     cat = owner.get("/limits").json()["catalog"]
-    now = [m for m in cat if not m["older"]]
-    assert [m["value"] for m in now] == ["haiku", "sonnet", "opus", "fable"]  # cheapest first
-    assert now[0]["name"] == "Haiku 5.5" and now[0]["about"] == "Fastest for quick answers"
-    assert all(m["price"] for m in cat) and not any(m["value"] == "default" for m in cat)
-    assert owner.post("/sessions", json={"model": "gpt-9"}).status_code == 400
+    # Only the newest Haiku, Sonnet and Opus, cheapest first: no older versions and no other models.
+    assert [m["value"] for m in cat] == ["haiku", "sonnet", "opus"] and not any(m["older"] for m in cat)
+    assert cat[0]["name"] == "Haiku 5.5" and cat[0]["about"] == "Fastest for quick answers"
+    assert all(m["price"] for m in cat)
+    for model in ("gpt-9", "fable", "claude-opus-4-8", "default"):
+        assert owner.post("/sessions", json={"model": model}).status_code == 400, model
     start = owner.get("/limits").json()["models"]
     sid = new(owner, model="auto")
 
@@ -391,7 +457,7 @@ def test_models(home, owner):
 def test_helper(owner, member):
     sid = new(owner)
     d = owner.post("/improve", json={"text": "make hello script plz", "session": sid})
-    assert d.status_code == 200 and d.text.startswith("Create `hello.py`")
+    assert d.status_code == 200 and d.text.startswith("Create `hello.py`") and d.headers["x-jak-lang"] == "English"
     assert not owner.get(f"/sessions/{sid}").json()["messages"]  # nothing was sent to Claude Code
     assert member.post("/improve", json={"text": "x", "session": sid}).status_code == 404
     s = {"helper_provider": "openrouter", "openrouter_endpoint": f"http://127.0.0.1:{PORT + 1}/router"}
