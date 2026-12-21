@@ -2,13 +2,16 @@
 import asyncio
 import os
 import tempfile
+import time
+from pathlib import Path
 
 import pytest
 
 os.environ.setdefault("JAK_DATA", tempfile.mkdtemp())
 os.environ.setdefault("JAK_WORKSPACES", tempfile.mkdtemp())
+os.environ.setdefault("JAK_FILES", tempfile.mkdtemp())
 from server import helper  # noqa: E402
-from server.helper import read_choice, untranslated  # noqa: E402
+from server.helper import read_choice, read_verdict, untranslated  # noqa: E402
 
 KNOWN = dict.fromkeys(("haiku", "sonnet", "opus", "fable"))
 
@@ -50,3 +53,45 @@ def test_translate_asks_again(monkeypatch):
     answers[:] = [REPLY, REPLY]
     with pytest.raises(helper.HelperError, match="in English instead of Persian"):
         asyncio.run(helper.translate(REPLY, "Persian", 1, None, "t"))
+
+
+def test_read_verdict():
+    # The last ALLOW or DENY line decides; anything else is a refusal.
+    assert read_verdict("ALLOW: runs the project's tests") == {"ok": True, "why": "runs the project's tests"}
+    assert read_verdict("Reading only.\n\n**DENY** - deletes the build folder, which was not asked for") == {
+        "ok": False, "why": "deletes the build folder, which was not asked for"}
+    assert read_verdict("ALLOW: looks fine\nOn second thought:\nDENY: pushes to the remote")["ok"] is False
+    assert read_verdict("allow")["ok"] is True
+    for said in ("", "I think this is fine.", "ALLOWED to read", "It is not clear. ALLOW or DENY?"):
+        assert read_verdict(said) == {"ok": False, "why": "The reviewer's answer could not be read."}, said
+    assert len(read_verdict("DENY: " + "very long reason " * 30)["why"]) <= 160
+
+
+def test_attachments_are_temporary(monkeypatch):
+    # Files are deleted once kept long enough, sent or not; files already gone (a restart empties /tmp) are forgotten.
+    from server import db, files
+
+    async def chunks(*parts):
+        for p in parts:
+            yield p
+
+    db.run("INSERT OR IGNORE INTO users(id,name,role,created) VALUES(1,'kim','member',0)")
+
+    async def upload(name):
+        return await files.receive(1, name, chunks(b"hel", b"lo"))
+    fresh, old, lost = (asyncio.run(upload(n)) for n in ("fresh.txt", "old.txt", "lost.txt"))
+    rows = {f["name"]: db.one("SELECT * FROM files WHERE id=?", f["id"]) for f in (fresh, old, lost)}
+    assert Path(rows["fresh.txt"]["path"]).read_bytes() == b"hello" and Path(rows["fresh.txt"]["path"]).is_relative_to(files.ROOT)
+    assert oct(files.ROOT.stat().st_mode & 0o777) == "0o700"
+    db.run("UPDATE files SET created=? WHERE id=?", time.time() - files.FILES_KEEP - 1, old["id"])
+    Path(rows["lost.txt"]["path"]).unlink()
+    stray = files.ROOT / "deleted-session"
+    stray.mkdir()
+    assert files.sweep() == 2
+    assert files.get(1, fresh["id"]) and not files.get(1, old["id"]) and not db.one("SELECT 1 FROM files WHERE id=?", lost["id"])
+    assert not Path(rows["old.txt"]["path"]).parent.exists() and not stray.exists()
+    # Too large: nothing is kept.
+    monkeypatch.setattr(files, "MAX_FILE", 4)
+    with pytest.raises(files.TooLarge):
+        asyncio.run(upload("big.txt"))
+    assert {p.name for p in files.WAITING.iterdir()} == {Path(rows["fresh.txt"]["path"]).parent.name}

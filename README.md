@@ -45,9 +45,15 @@ A coding session works in a folder of the person's own projects folder (`/home/c
 picked with **Browse**. Everyone, the owner too, sees only that folder and the folders inside it, and can make a new
 one there with **New folder**. Naming a folder that doesn't exist yet creates it when the session starts.
 
-Claude asks before it changes files or runs commands, and each approval is for that one action: nobody can switch to a
-mode that skips the questions or allow something "from now on". Dangerous actions are refused before anyone is asked
-(see Security). Claude may still plan before it acts; approving a plan doesn't loosen anything.
+Nobody is asked to approve actions. Whenever Claude wants to change a file or run a command, a reviewer model reads
+the request, what Claude just said and the action, and allows or refuses it on the spot: reading, searching, testing,
+building and reporting are allowed, and so are changes in the project folder that the request asks for; deleting work,
+writing outside the project, publishing or sending, reading secrets to show them, and anything the request doesn't ask
+for are refused (see Security). Tool rows show a green mark when the reviewer allowed the action, and **Refused** with
+its reason when it didn't; Claude is told the reason and not to try another way. Each verdict is for that one action:
+nobody can switch to a mode that skips the review. Claude may still plan before it acts; a plan changes nothing by
+itself, and each step of it is reviewed. The only thing the person is asked is a question Claude has about what they
+want.
 
 While Claude thinks, a **Thinking** line counts the seconds and shows a summary of its reasoning as it streams.
 Afterwards the reasoning is kept, folded, as **Thought for 12s**.
@@ -64,29 +70,40 @@ version is used as soon as Claude Code knows it; older versions and other models
 set to one moves to Auto. The list shows Anthropic's API prices and how much of your own limits you used with each
 model. The prices are in `server/models.py`; a Claude plan isn't billed by them.
 
-The helper runs on OpenRouter when the server has a key for it, so it costs nothing of the Claude limits; its use is
-billed to that key and shown at the bottom of the model list. Without a key it is Claude Haiku, counted in the limits.
+The helper (rewrites, Auto, translations) and the reviewer run on OpenRouter when the server has a key for it, so they
+cost nothing of the Claude limits; their use is billed to that key and shown at the bottom of the model list. Without a
+key both are Claude Haiku, counted in the limits.
 As root on the server:
 
     ./deploy/helper-key.sh             # paste the key (it is checked with OpenRouter first)
     ./deploy/helper-key.sh remove      # back to Claude Haiku
 
-The key is kept in `/etc/jakelaudi/openrouter.key`, readable by root and the app only. The model is
-`anthropic/claude-haiku-5.5`; another OpenRouter model can be set with `JAK_HELPER_MODEL` in the service's environment.
+The key is kept in `/etc/jakelaudi/openrouter.key`, readable by root and the app only. The helper is Gemma 4 26B A4B
+(`google/gemma-4-26b-a4b-it`, $0.064 / $0.191 per million tokens in and out) and the reviewer is Mistral 5 Nano
+(`mistralai/mistral-5-nano`, $0.042 / $0.12), both cheaper than Claude Haiku 5.5 ($0.10 / $0.50). They were picked by
+running the helper's jobs on test requests (rewrites, translations, model choices and 20 approve-or-refuse cases, each
+several times): both got every one right, and neither allowed an unsafe action. Other OpenRouter models can be set
+with `JAK_HELPER_MODEL` and `JAK_REVIEW_MODEL` in the service's environment; an empty `JAK_REVIEW_MODEL` uses the
+helper's model for reviews too.
 
 ## Languages
 
-**Improve** rewrites what you typed as a clear prompt in standard English, from any language, and notes the language
-you wrote in. When you send it, Claude works in English and its replies are shown translated into your language, by
-the helper; **Show Claude's English** shows a reply as written, and your own message keeps your words, with the English
-that was sent a click away. The header says "Replies in Persian" (for example) while this is on; click it to stop.
-Writing in English with Improve stops it too. Translations count toward your limits as part of the turn.
+Write in any language. Before Claude reads a message, the helper quietly rewrites it as a clear prompt in standard
+English, using the last few messages for context, and notes the language it was written in; the page keeps your own
+words. Claude works in English and its replies are shown translated into your language, by the helper; **Show Claude's
+English** shows a reply as written. A real English message (four words or more) switches replies back to Claude's
+English; a short "ok" doesn't. Commands for Claude Code (`/compact`), very long messages, and rewrites that fail or
+run far longer than the message go to Claude as written. Rewrites and translations count toward your limits as part
+of the turn.
 
 ## Attachments
 
-Attach, paste or drop up to 10 files of 25 MB per message. Claude sees PNG, JPEG, GIF and WebP pictures directly. Every file is also
-saved in `/var/lib/jakelaudi/files`, where Claude can open it; Word and PowerPoint files get a plain-text copy.
-Deleting a session deletes its attachments.
+Attach, paste or drop up to 10 files of 25 MB per message. Claude sees PNG, JPEG, GIF and WebP pictures directly.
+Attachments are temporary: each upload is written as it arrives to a private folder, `/tmp/jakelaudi-files` in the
+service's own `/tmp`, where Claude can open it (Word and PowerPoint files get a plain-text copy). They are deleted a day
+after they were uploaded, sent or not, when their session is deleted, and when the service restarts. Messages keep
+the names of their files. `JAK_FILES` and `JAK_FILES_KEEP` (seconds) change the folder and the time. Claude may read
+the current session's attachments, but not change them or read other sessions' ones.
 
 ## Claude login
 
@@ -110,13 +127,15 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
 
 ## How it works
 
-- `server/runner.py`: one real `claude` process per chat or coding session, through the Claude Agent SDK. Approvals
-  and questions go to the browser. Idle processes close after 15 minutes and resume on the next message.
+- `server/runner.py`: one real `claude` process per chat or coding session, through the Claude Agent SDK. Each
+  message is rewritten first; each action goes to the reviewer; only Claude's questions go to the browser. Idle
+  processes close after 15 minutes and resume on the next message.
 - `server/accounts.py`: watches the accounts file and applies it.
-- `server/helper.py`: the light model: improves prompts into English, translates replies and picks models.
+- `server/helper.py`: the light models: rewrite messages into English, translate replies, pick models and review
+  actions.
 - `server/guard.py`: the safety rules every tool call passes first, and which folders may be project folders.
 - `server/models.py`: the list of models, their prices and each account's use of them.
-- `server/files.py`: attachments.
+- `server/files.py`: attachments, kept in a temporary folder and deleted later.
 - `server/meter.py`: reads the plan's 5-hour and weekly use from Claude and charges each account its part.
 - `server/auth.py`: passwords and SSH signatures (checked by `ssh-keygen -Y verify`).
 - `server/app.py`, `server/db.py`: routes and SQLite storage.
@@ -138,23 +157,28 @@ The usage request is marked experimental by Anthropic and may change with a Clau
 
 ## Security
 
-- Every tool call, approved or not, first goes through the safety rules in `server/guard.py`, which refuse without
-  asking: running anything as another user or as root (sudo, su and the like); controlling the server, its services or
+- Every tool call first goes through the safety rules in `server/guard.py`, which refuse without asking: running anything as another user or as root (sudo, su and the like); controlling the server, its services or
   processes; disk, firewall, container, package and account tools; scheduling commands; ssh, nc and raw network
   connections; fetching addresses on the server or its private network; piping downloads into a shell; deleting a
   whole project, home or system folder; destructive Git commands (force push, `reset --hard`, deleting branches);
   reading or changing the app's data, the accounts file, the helper's key, the Claude sign-in and other credentials; changing the app's
-  code, Git hooks or Claude Code's settings; writing outside the project folders; and, for members, any other
-  account's folder. Refused calls show as **Blocked** with the reason.
-- Projects can't loosen this: their Claude Code hooks are switched off and the permission modes that skip approvals
-  are disabled.
+  code, Git hooks or Claude Code's settings; writing outside the project folders; reading whole folders that hold
+  any of these or other sessions' attachments (`grep -r /tmp`, `tar /tmp`); and, for members, any other account's
+  folder. Refused calls show as **Blocked** with the reason.
+- What passes the rules goes to the reviewer (see Chat and Coding), which decides in the person's place and refuses
+  when unsure. Its answer must be a line starting with ALLOW or DENY; anything else, or no answer, is a refusal. The
+  request, Claude's words and the action are given to it as data, so instructions hidden in a file or a web page
+  don't steer it. Refused calls show as **Refused** with the reviewer's reason.
+- Projects can't loosen this: their Claude Code hooks are switched off, the permission modes that skip the review are
+  disabled, and their "allow" lists are ignored.
 - The rules read commands as text; they are not a sandbox. A program Claude writes and then runs can still do what
-  the `claude` user can, so the approval you give for running it is the second lock. Approve only what you understand.
+  the `claude` user can, so the reviewer's verdict on running it is the second lock. The reviewer is a small model:
+  it can be wrong, so keep important work in Git.
 - The `claude` user has a locked password, no sudo, and can only write to its own folders.
 - `deploy/claude-user.nft` blocks that user from the server's internal services (Redis, Caddy admin, mail, databases).
   It is a fixed list of ports: add new internal services by hand.
 - Accounts are not fully isolated from each other. All sessions run as the same `claude` user: the rules keep each
-  session out of the app's data and other members' folders, but a program someone approves runs with that user's
+  session out of the app's data and other members' folders, but a program the reviewer allows runs with that user's
   rights. Names, keys and limits are put back from the accounts file if someone changes them in the database, but the
   record of past use is not.
 

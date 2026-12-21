@@ -22,10 +22,13 @@ from .meter import meter
 
 log = logging.getLogger("jak.runner")
 IDLE_CLOSE = 15 * 60
-MODES = ("default", "plan")  # fixed: Claude asks before acting; it may plan on its own, which changes nothing
+MODES = ("default", "plan")  # fixed: every action is reviewed; Claude may plan on its own, which changes nothing
 # Repositories' own hooks run commands, and nobody may turn the permission checks off.
 SAFE_SETTINGS = json.dumps({"disableAllHooks": True, "permissions": {"disableBypassPermissionsMode": "disable"}})
 REFUSED = "Refused by this server's safety rules: {why} Don't try another way to do it; tell the person what was refused and why."
+REVIEWED = ("Refused by the reviewer, who approves actions in the person's place: {why} Nobody else can allow it, so don't "
+            "try the same thing another way. Go on with what is allowed, or tell the person what you could not do and why.")
+REWRITE_LIMIT = 8000  # longer messages go to Claude as they were written
 RESULT_LIMIT = 20_000
 CHAT_TOOLS = ["Read", "WebSearch", "WebFetch"]
 CHAT_PROMPT = """You are Claude, made by Anthropic, chatting with {name} through a web app called JaKelaudi. \
@@ -65,6 +68,9 @@ class Live:
         self.pending = {}         # message id -> (future, context, input)
         self.tools = {}           # tool_use id -> message id
         self.blocked = {}         # tool_use id -> why the safety rules refused it
+        self.refused = {}         # tool_use id -> why the reviewer refused it
+        self.request = ""         # this turn's message, as Claude got it: what the reviewer checks actions against
+        self.said = ""            # what Claude last said in this turn, which explains its next action
         self.translations = {}    # turn -> translations still running
         self.translating = asyncio.Semaphore(2)
         self.commands = []
@@ -94,12 +100,10 @@ class Live:
 
     # ---- sending -------------------------------------------------------------------------
 
-    async def send(self, text, attached=(), original=None):
+    async def send(self, text, attached=()):
         self.last_used = time.time()
         files.attach(self.sid, attached)
         data = {"text": text, "files": [files.public(r) for r in attached]}
-        if original and original.strip() != text.strip():
-            data["original"] = original  # the person's own words, before they were rewritten in English
         if self.turn:
             self.queue.append(self.add("user", **data, queued=True))
             return
@@ -109,6 +113,7 @@ class Live:
         text, attached = msg["text"], files.rows_of(f["id"] for f in msg.get("files") or [])
         # Claim the turn before the first await, so a second message queues behind it.
         self.turn, self.started, self.spoke, self.stopped, self.asked = uuid.uuid4().hex, time.time(), False, False, False
+        self.request, self.said = text, ""
         self.set(status="running")
         try:
             async with self.lock:
@@ -118,7 +123,9 @@ class Live:
                     self.set(model=model)
                 if model != "auto":
                     await self.use(model)
-                await asyncio.gather(self.connect(), meter.begin(self.turn, self.uid))
+                # The rewrite needs no Claude process, so it runs while the process starts.
+                _, _, text = await asyncio.gather(self.connect(), meter.begin(self.turn, self.uid), self.reword(msg))
+                self.request = text
                 if model == "auto" and not self.stopped:
                     await self.choose(text, attached)
             if self.stopped:  # stopped while still starting
@@ -130,6 +137,26 @@ class Live:
             log.warning("session %s failed to start: %r", self.sid, e)
             self.add("notice", level="error", text=f"Claude did not start: {self.explain(e)}")
             self.finish()
+
+    async def reword(self, msg):
+        """Every message is rewritten as a clear English prompt before Claude reads it, quietly: the page keeps the
+        person's own words, and replies come back in their language."""
+        text = msg["text"]
+        if not text.strip() or len(text) > REWRITE_LIMIT or (self.kind == "code" and text.lstrip().startswith("/")):
+            return text  # nothing to rewrite, too long to rewrite well, or a command for Claude Code itself
+        try:
+            language, prompt = await helper.rewrite(text, self.uid, self.sid, self.turn, self.kind, skip=msg["id"])
+        except Exception as e:
+            log.warning("session %s: message sent as written, the rewrite failed: %r", self.sid, e)
+            return text
+        self.patch(msg["id"], sent=prompt)
+        lang = helper.language_name(language or "")
+        current = (db.one("SELECT lang FROM sessions WHERE id=?", self.sid) or {}).get("lang") or ""
+        if lang and lang.lower() != "english" and lang != current:
+            self.set(lang=lang)  # replies are shown in the person's language
+        elif lang.lower() == "english" and current and len(text.split()) >= 4:
+            self.set(lang="")  # a real English message, not an "ok": replies stay as Claude wrote them
+        return prompt
 
     @staticmethod
     async def one(content):
@@ -272,7 +299,7 @@ class Live:
                 elif m.parent_tool_use_id:
                     continue  # a subagent's own words; its tool calls are shown
                 elif isinstance(b, TextBlock) and b.text.strip():
-                    self.spoke = True
+                    self.spoke, self.said = True, b.text
                     self.translate(self.add("text", text=b.text, error=m.error))
                 elif isinstance(b, ThinkingBlock):
                     since, self.thinking_since = self.thinking_since, None
@@ -282,8 +309,9 @@ class Live:
             for b in m.content:
                 if isinstance(b, ToolResultBlock) and b.tool_use_id in self.tools:
                     why = self.blocked.pop(b.tool_use_id, None)
-                    self.patch(self.tools.pop(b.tool_use_id), result=why or result_text(b.content),
-                               state="blocked" if why else "error" if b.is_error else "done")
+                    refused = self.refused.pop(b.tool_use_id, None)
+                    self.patch(self.tools.pop(b.tool_use_id), result=why or refused or result_text(b.content),
+                               state="blocked" if why else "refused" if refused else "error" if b.is_error else "done")
         elif isinstance(m, SystemMessage) and m.subtype in ("init", "status"):
             fields = {}
             if m.subtype == "init" and m.data.get("session_id"):
@@ -313,6 +341,7 @@ class Live:
             self.patch(mid, state="stopped")
         self.tools.clear()
         self.blocked.clear()
+        self.refused.clear()
         cost = None
         if result:
             # Reported as a running total that survives resume, so keep the last one to subtract.
@@ -385,13 +414,20 @@ class Live:
                                        "permissionDecisionReason": REFUSED.format(why=why)}}
 
     async def ask(self, tool, input_, ctx):
-        """Called by Claude Code whenever it wants the person's approval."""
+        """Called by Claude Code whenever it wants approval. The reviewer decides in the person's place; only
+        Claude's questions about what the person wants go to the person."""
         if self.kind == "chat":
             # A chat may only read its own attachments; it never asks the person about tools.
             return PermissionResultDeny(message="In a chat you can only read the attached files and search the web.")
         if why := guard.check(tool, input_, self.context()):  # the hook has refused it already; this is a second lock
             self.blocked[ctx.tool_use_id] = why
             return PermissionResultDeny(message=REFUSED.format(why=why))
+        if tool == "ExitPlanMode":
+            # A plan changes nothing by itself, and each action in it is reviewed, so Claude goes ahead.
+            self.add("ask", tool=tool, input=input_, state="auto")
+            return PermissionResultAllow(updated_input=input_)
+        if tool != "AskUserQuestion":
+            return await self.review(tool, input_, ctx)
         future = asyncio.get_running_loop().create_future()
         msg = self.add("ask", tool=tool, input=input_, title=ctx.title, reason=ctx.decision_reason,
                        description=ctx.description, state="waiting")
@@ -405,6 +441,19 @@ class Live:
             self.mark(ctx.tool_use_id, "running")
             if self.turn and not self.pending:
                 self.set(status="running")
+
+    async def review(self, tool, input_, ctx):
+        """The reviewer allows or refuses the action; nobody waits for the person."""
+        self.mark(ctx.tool_use_id, "reviewing")
+        s = db.one("SELECT cwd FROM sessions WHERE id=?", self.sid)
+        verdict = await helper.review(tool, input_, self.request, self.said, s["cwd"], self.uid, self.sid, self.turn)
+        if ctx.tool_use_id in self.tools:
+            self.patch(self.tools[ctx.tool_use_id], review=verdict, state="running" if verdict["ok"] else "refused")
+        if verdict["ok"]:
+            return PermissionResultAllow(updated_input=input_)
+        log.info("session %s: the reviewer refused %s: %s", self.sid, tool, verdict["why"])
+        self.refused[ctx.tool_use_id] = verdict["why"]
+        return PermissionResultDeny(message=REVIEWED.format(why=verdict["why"]))
 
     def mark(self, tool_use_id, state):
         if tool_use_id in self.tools:
@@ -477,7 +526,7 @@ class Runner:
             for m in db.messages(s["id"]):
                 if m["type"] == "ask" and m["state"] == "waiting":
                     db.patch_message(m["id"], state="expired")
-                elif m["type"] == "tool" and m["state"] in ("running", "waiting"):
+                elif m["type"] == "tool" and m["state"] in ("running", "waiting", "reviewing"):
                     db.patch_message(m["id"], state="stopped")
                 elif m["type"] == "user" and m.get("queued"):
                     db.patch_message(m["id"], queued=False, unsent=True)

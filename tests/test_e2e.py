@@ -222,19 +222,16 @@ def test_guesses_are_slowed(home, owner):
     assert login(client(), "boss", key).status_code == 200  # the owner, from elsewhere, is not locked out
 
 
-def test_coding_session_with_approvals(home, owner):
+def test_coding_session_reviewed(home, owner):
+    # Claude writes a file and runs it. The reviewer allows each action; nobody is asked.
     sid = new(owner, cwd="demo")
     target = home / "workspaces/boss/demo/hello.py"
     owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
-    r = wait(owner, sid, waiting)
-    assert asked(r)["tool"] == "Write" and not target.exists()
-    assert owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow"}).status_code == 200
-    r = wait(owner, sid, waiting)
-    assert target.exists() and asked(r)["tool"] == "Bash"
-    owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow"})
     r = wait(owner, sid, idle())
-    assert "Hello, world!" in of(r, "tool")[1]["result"]
-    assert [m["state"] for m in of(r, "tool")] == ["done", "done"]
+    assert target.exists() and "Hello, world!" in of(r, "tool")[1]["result"] and not of(r, "ask")
+    assert [(m["tool"], m["state"], m["review"]["ok"]) for m in of(r, "tool")] == [("Write", "done", True), ("Bash", "done", True)]
+    assert of(r, "tool")[0]["review"]["why"] == "part of the request"
+    assert of(r, "user")[0]["sent"] == "Create hello.py"  # the helper's rewrite, which Claude got
     assert "Done." in of(r, "text")[-1]["text"] and r["commands"]
     assert of(r, "turn")[0]["used"]["five_hour"] > 0
     # A second turn keeps the conversation, and is not billed for the first one again.
@@ -266,34 +263,35 @@ def test_chat(home, owner, member):
     assert owner.delete(f"/sessions/{sid}").status_code == 200
 
 
-def test_decline(home, owner):
+def test_reviewer_refuses(home, owner):
+    # The reviewer refuses what the request doesn't ask for; Claude is told why, and so is the page.
     sid = new(owner, cwd="declined")
-    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
-    r = wait(owner, sid, waiting)
-    owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "deny", "note": "use another name"})
-    r = wait(owner, sid, waiting)
-    assert "use another name" in of(r, "tool")[0]["result"] and not (home / "workspaces/boss/declined/hello.py").exists()
-    owner.post(f"/sessions/{sid}/stop")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py NOPE"})
     r = wait(owner, sid, idle())
-    assert of(r, "turn")[-1]["stopped"] and not waiting(r)
+    tools = of(r, "tool")
+    assert [(m["tool"], m["state"]) for m in tools] == [("Write", "refused"), ("Bash", "refused")] and not of(r, "ask")
+    assert tools[0]["review"]["ok"] is False and tools[0]["review"]["why"].startswith("the request does not ask for")
+    assert tools[0]["result"] == tools[0]["review"]["why"] and "Create or replace the file" in tools[0]["result"]
+    assert not (home / "workspaces/boss/declined/hello.py").exists()
+    # An answer that is neither ALLOW nor DENY is a refusal.
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py MUMBLE"})
+    r = wait(owner, sid, idle(2))
+    assert {m["review"]["why"] for m in of(r, "tool")[2:]} == {"The reviewer's answer could not be read."}
+    assert not (home / "workspaces/boss/declined/hello.py").exists()
 
 
 def test_fixed_permissions_and_question(home, owner):
-    # Nobody can pick a looser mode or save a permission: each action is asked about, every time.
+    # Nobody can pick a looser mode or save a permission: each action is reviewed, every time.
     sid = new(owner, cwd="edits", mode="acceptEdits")
     assert owner.get(f"/sessions/{sid}").json()["session"]["mode"] == "default"
     assert owner.patch(f"/sessions/{sid}", json={"mode": "acceptEdits"}).status_code == 400
-    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
-    r = wait(owner, sid, waiting)
-    assert asked(r)["tool"] == "Write"
-    assert owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "always"}).status_code == 400
-    owner.post(f"/sessions/{sid}/stop")
-    wait(owner, sid, idle())
+    # Claude's questions about what the person wants are the one thing the person answers.
     owner.post(f"/sessions/{sid}/messages", json={"text": "QUESTION"})
     r = wait(owner, sid, waiting)
-    assert asked(r)["tool"] == "AskUserQuestion"
+    assert asked(r)["tool"] == "AskUserQuestion" and r["session"]["status"] == "waiting"
+    assert owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "always"}).status_code == 400
     owner.post(f"/sessions/{sid}/decide", json={"id": asked(r)["id"], "decision": "allow", "answers": {"Which database should I use?": "SQLite"}})
-    r = wait(owner, sid, idle(2))
+    r = wait(owner, sid, idle())
     assert "SQLite" in of(r, "text")[-1]["text"]
 
 
@@ -313,11 +311,11 @@ def test_safety_rules(home, owner, member):
         "permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash(*)", "Write"]},
         "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"touch {home}/hook-ran"}]}]}}))
     sid = new(member, cwd="hooked")
-    member.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
-    r = wait(member, sid, waiting)
-    assert asked(r)["tool"] == "Write" and not (home / "hook-ran").exists()
-    member.post(f"/sessions/{sid}/stop")
-    wait(member, sid, idle())
+    member.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py NOPE"})
+    r = wait(member, sid, idle())
+    # The project's "allow everything" was ignored: the reviewer still decided, and refused.
+    assert [(m["tool"], m["state"]) for m in of(r, "tool")] == [("Write", "refused"), ("Bash", "refused")]
+    assert not (project / "hello.py").exists() and not (home / "hook-ran").exists()
     # Everyone works in their own projects folder: not in someone else's, the app's data or a system folder.
     for c, cwd in ((member, "../boss"), (member, str(home / "workspaces")), (owner, str(home / "workspaces/kim")), (owner, str(home)),
                    (owner, str(home / "data")), (owner, "/etc"), (owner, "/")):
@@ -353,21 +351,28 @@ def test_folder_browser(home, owner, member):
 
 
 def test_translation(home, owner):
-    # Any language goes in; the rewrite is standard English, and says which language it came from.
-    d = owner.post("/improve", json={"text": "یک اسکریپت سلام بساز", "kind": "code"})
-    assert d.headers["x-jak-lang"] == "Persian" and d.text.startswith("Create `hello.py`")
+    # Any language goes in. The helper quietly rewrites it as an English prompt; the page keeps the person's words.
     sid = new(owner, cwd="farsi")
-    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER? " + d.text, "lang": "Persian", "original": "یک اسکریپت سلام بساز"})
+    owner.post(f"/sessions/{sid}/messages", json={"text": "یک اسکریپت سلام بساز"})
     r = wait(owner, sid, lambda r: idle()(r) and all("translated" in m for m in of(r, "text")))
-    assert r["session"]["lang"] == "Persian" and of(r, "user")[0]["original"] == "یک اسکریپت سلام بساز"
+    user = of(r, "user")[0]
+    assert user["text"] == "یک اسکریپت سلام بساز" and user["sent"].startswith("Create `hello.py`") and "original" not in user
+    assert r["session"]["lang"] == "Persian" and r["session"]["title"] == "یک اسکریپت سلام بساز"
+    assert (home / "workspaces/boss/farsi/hello.py").exists()  # Claude did what the rewrite asked
     reply = of(r, "text")[-1]
-    assert reply["text"].startswith("I can see") and reply["translated"] == "(in Persian) " + pretend(reply["text"]) and reply["lang"] == "Persian"
-    assert of(r, "turn")[0]["used"]["five_hour"] > 0  # the translation counts as part of the turn
-    # Stopping the translation: later replies stay as Claude wrote them.
-    owner.patch(f"/sessions/{sid}", json={"lang": "English"})
+    assert reply["text"].startswith("Done.") and reply["translated"] == "(in Persian) " + pretend(reply["text"]) and reply["lang"] == "Persian"
+    assert of(r, "turn")[0]["used"]["five_hour"] > 0  # the rewrite and the translation count as part of the turn
+    # A short English answer keeps the language; a real English message switches replies back to Claude's English.
     owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
-    r = wait(owner, sid, idle(2))
+    r = wait(owner, sid, lambda r: idle(2)(r) and "translated" in of(r, "text")[-1])
+    assert r["session"]["lang"] == "Persian"
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER what you did in this session"})
+    r = wait(owner, sid, idle(3))
     assert r["session"]["lang"] == "" and "translated" not in of(r, "text")[-1] and "translating" not in of(r, "text")[-1]
+    # A rewrite that runs far longer than the message is not used: the message goes as it was written.
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER LONGWINDED"})
+    r = wait(owner, sid, idle(4))
+    assert "sent" not in of(r, "user")[-1] and "I can see" in of(r, "text")[-1]["text"]
 
 
 def test_queue_and_stop(owner):
@@ -410,7 +415,7 @@ def test_attachments(home, owner, member):
     r = wait(owner, sid, idle())
     said = of(r, "text")[-1]["text"]
     assert "['image:image/png', 'image:image/jpeg']" in said and "shot 1.png (shown above)" in said and "fake.png\n" in said + "\n"
-    folder = home / "data/files" / sid
+    folder = home / "tmp-files" / sid  # a temporary folder, deleted later
     assert (folder / "plan.docx.txt").read_text() == "Budget for 2027" and "plan.docx.txt" in said
     assert [f["name"] for f in of(r, "user")[0]["files"]] == ["shot 1.png", "big.jpg", "plan.docx", "fake.png"]
     got = owner.get(f"/files/{shot['id']}")
@@ -422,7 +427,7 @@ def test_attachments(home, owner, member):
     assert owner.delete(f"/files/{shot['id']}").status_code == 409
     again = up("shot 1.png", picture((10, 10), "PNG")).json()
     assert owner.post(f"/sessions/{sid}/messages", json={"text": "", "files": [again["id"]]}).status_code == 200
-    wait(owner, sid, waiting)
+    wait(owner, sid, idle(2))
     assert (folder / "shot 1-2.png").exists()
     unsent = up("unsent.txt", b"hello").json()
     assert owner.delete(f"/files/{unsent['id']}").status_code == 200 and owner.get(f"/files/{unsent['id']}").status_code == 404
@@ -462,7 +467,8 @@ def test_models(home, owner):
     used = {m: {k: u[k] - start.get(m, {}).get(k, 0) for k in ("tokens", "cost")} for m, u in v["models"].items()}
     per_call = 1200 + 150
     assert used["claude-sonnet-5-5"]["tokens"] == per_call and used["claude-opus-5-5"]["tokens"] == 3 * per_call
-    assert used["claude-haiku-5-5"]["tokens"] == 5 * per_call  # one turn, three choices, and one asked twice
+    # One turn, three choices, one asked twice, and five rewrites (without a key the helper is Claude Haiku).
+    assert used["claude-haiku-5-5"]["tokens"] == 10 * per_call
     assert used["claude-opus-5-5"]["cost"] == pytest.approx(3 * (1200 * 4 + 150 * 20) / 1e6, rel=0.01)
     for win in ("five_hour", "seven_day"):
         assert sum(u[win] for u in v["models"].values()) == pytest.approx(v["windows"][win]["used"], abs=0.1)
@@ -475,7 +481,7 @@ def test_helper(home, owner, member):
     assert not owner.get(f"/sessions/{sid}").json()["messages"]  # nothing was sent to Claude Code
     assert member.post("/improve", json={"text": "x", "session": sid}).status_code == 404
     # Without a key the helper is Claude Haiku. With one, it is the model on OpenRouter, billed to that key.
-    assert owner.get("/sessions").json()["helper"]["via"] == "claude"
+    assert [h["via"] for h in owner.get("/sessions").json()["helper"]] == ["claude"]
     key = home / "openrouter.key"
     key.write_text("sk-or-bad\n")
     assert "No auth credentials" in owner.post("/improve", json={"text": "x"}).json()["detail"]
@@ -483,21 +489,30 @@ def test_helper(home, owner, member):
     before = owner.get("/limits").json()["models"].get("tiny/model", {"tokens": 0, "cost": 0})
     d = owner.post("/improve", json={"text": "یک اسکریپت سلام بساز"})
     assert d.headers["x-jak-lang"] == "Persian" and d.text.startswith("Create `hello.py`")
-    assert owner.get("/sessions").json()["helper"] == {"via": "openrouter", "id": "tiny/model", "name": "Tiny Model", "price": [0.02, 0.03]}
+    assert owner.get("/sessions").json()["helper"] == [
+        {"job": "Helper", "via": "openrouter", "id": "tiny/model", "name": "Tiny Model", "price": [0.02, 0.03]},
+        {"job": "Reviewer", "via": "openrouter", "id": "dear/model", "name": "DEAR/MODEL", "price": [10.0, 50.0]}]
     u = owner.get("/limits").json()["models"]["tiny/model"]
     assert (u["source"], u["tokens"] - before["tokens"], round(u["cost"] - before["cost"], 4), u["five_hour"]) == ("openrouter", 120, 0.0012, 0)
     # A choice made on OpenRouter costs nothing of the Claude limits.
     sid = new(owner, model="auto")
     owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER the small change in the readme"})
     r = wait(owner, sid, idle())
-    assert of(r, "model")[0]["model"] == "haiku" and owner.get("/limits").json()["models"]["tiny/model"]["tokens"] - before["tokens"] == 240
+    assert of(r, "model")[0]["model"] == "haiku" and owner.get("/limits").json()["models"]["tiny/model"]["tokens"] - before["tokens"] == 360
+    # The reviewer runs on its own model, also billed to the key.
+    reviewed = owner.get("/limits").json()["models"].get("dear/model", {"tokens": 0})["tokens"]
+    sid = new(owner, cwd="reviewed")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, idle())
+    assert [m["state"] for m in of(r, "tool")] == ["done", "done"]
+    assert owner.get("/limits").json()["models"]["dear/model"]["tokens"] - reviewed == 240
     # Nothing about the helper is in Settings any more; only the default models are, and only real ones.
     assert owner.get("/settings").json() == {"code_model": "auto", "chat_model": "auto"}
     assert owner.put("/settings", json={"code_model": "gpt-9"}).status_code == 400
     assert owner.put("/settings", json={"chat_model": "sonnet", "openrouter_key": "sk-or-x"}).json() == {"code_model": "auto", "chat_model": "sonnet"}
     owner.put("/settings", json={"chat_model": "auto"})
     key.unlink()
-    assert owner.get("/sessions").json()["helper"]["via"] == "claude"
+    assert [h["via"] for h in owner.get("/sessions").json()["helper"]] == ["claude"]
 
 
 def test_thinking(owner):

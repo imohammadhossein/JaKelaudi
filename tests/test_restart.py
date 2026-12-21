@@ -13,7 +13,7 @@ from tests.test_e2e import PW, ROOT, asked, client, home, idle, new, of, owner, 
 def test_restart_mid_turn(home, owner):  # noqa: F811
     sid = new(owner, cwd="restart")
     owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
-    wait(owner, sid, waiting)
+    wait(owner, sid, lambda r: any(m["state"] == "reviewing" for m in of(r, "tool")))  # killed while the reviewer decides
     pid = int(subprocess.check_output(["pgrep", "-f", f"tests.demo 8951 {home}"]).split()[0])
     os.kill(pid, signal.SIGKILL)
     time.sleep(1)

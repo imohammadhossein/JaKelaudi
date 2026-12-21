@@ -1,4 +1,7 @@
-"""Attachments. Images go to Claude as pictures; every file is also saved where Claude's tools can read it."""
+"""Attachments. Images go to Claude as pictures; every file is also saved where Claude's tools can read it.
+
+Files are temporary: they are written to a private folder under /tmp and deleted a day after they were uploaded (sent
+or not), when their session is deleted, and when the service restarts. Messages keep their names."""
 import base64
 import io
 import re
@@ -13,9 +16,9 @@ from xml.etree import ElementTree
 from PIL import Image, ImageOps
 
 from . import db
-from .config import DATA
+from .config import FILES, FILES_KEEP
 
-ROOT = DATA / "files"
+ROOT = FILES
 WAITING = ROOT / "new"         # uploaded, not sent yet
 MAX_FILE = 25 * 1024 * 1024
 MAX_INLINE = 3_500_000         # Claude takes 5 MB per picture after encoding
@@ -41,24 +44,47 @@ def safe_name(name):
     return (f"{stem[:80]}.{ext[:10]}" if dot and stem else name[:80]) or "file"
 
 
-def folder(session_id):
-    path = ROOT / session_id
-    path.mkdir(parents=True, exist_ok=True)
+def private(path):
+    """Make a folder that only this service's user can open."""
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ROOT.chmod(0o700)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
+
+
+def folder(session_id):
+    return private(ROOT / session_id)
 
 
 def public(row):
     return {"id": row["id"], "name": row["name"], "kind": row["kind"], "size": row["size"]}
 
 
-def save(user_id, name, data):
+class TooLarge(Exception):
+    pass
+
+
+async def receive(user_id, name, chunks):
+    """Write an upload to its temporary file as it arrives, so a large file is never held in memory."""
     fid, name = uuid.uuid4().hex, safe_name(name)
-    mime = image_type(data)
-    path = WAITING / fid / name
-    path.parent.mkdir(parents=True)
-    path.write_bytes(data)
+    path = private(WAITING / fid) / name
+    size = 0
+    try:
+        with path.open("wb") as out:
+            async for chunk in chunks:
+                size += len(chunk)
+                if size > MAX_FILE:
+                    raise TooLarge
+                out.write(chunk)
+        if not size:
+            raise ValueError("empty")
+    except BaseException:
+        shutil.rmtree(path.parent, ignore_errors=True)
+        raise
+    with path.open("rb") as f:
+        mime = image_type(f.read(16))
     db.run("INSERT INTO files(id,user_id,name,kind,mime,size,path,created) VALUES(?,?,?,?,?,?,?,?)", fid, user_id, name,
-           "image" if mime else "file", mime or "application/octet-stream", len(data), str(path), time.time())
+           "image" if mime else "file", mime or "application/octet-stream", size, str(path), time.time())
     return public(db.one("SELECT * FROM files WHERE id=?", fid))
 
 
@@ -68,9 +94,12 @@ def get(user_id, fid):
 
 
 def discard(row):
-    Path(row["path"]).unlink(missing_ok=True)
+    """Delete one file, the text copied out of it, and its row."""
+    path = Path(row["path"])
+    for p in (path, path.with_name(path.name + ".txt")):
+        p.unlink(missing_ok=True)
     if row["session_id"] is None:
-        Path(row["path"]).parent.rmdir()
+        shutil.rmtree(path.parent, ignore_errors=True)
     db.run("DELETE FROM files WHERE id=?", row["id"])
 
 
@@ -160,9 +189,19 @@ def forget_session(session_id):
 
 
 def sweep():
-    """Uploads that were never sent are removed after a day."""
-    for row in db.all("SELECT * FROM files WHERE session_id IS NULL AND created<?", time.time() - 86400):
-        try:
-            discard(row)
-        except OSError:
-            db.run("DELETE FROM files WHERE id=?", row["id"])
+    """Delete files that were kept long enough, and forget files that are gone (the service's /tmp is emptied when it
+    restarts). Returns how many were removed."""
+    gone = 0
+    for row in db.all("SELECT * FROM files"):
+        if row["created"] < time.time() - FILES_KEEP or not Path(row["path"]).is_file():
+            try:
+                discard(row)
+            except OSError:
+                db.run("DELETE FROM files WHERE id=?", row["id"])
+            gone += 1
+    if ROOT.is_dir():  # folders left by sessions that are gone
+        live = {r["id"] for r in db.all("SELECT id FROM sessions")}
+        for d in ROOT.iterdir():
+            if d.is_dir() and d.name != WAITING.name and d.name not in live:
+                shutil.rmtree(d, ignore_errors=True)
+    return gone
