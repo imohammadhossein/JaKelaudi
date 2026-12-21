@@ -14,7 +14,7 @@ Accounts are defined in one file on the server, `/etc/jakelaudi/users.json`. Onl
         {
           "user": "mh",                              what they type to sign in; also the name of their projects folder
           "name": "MH",                              shown in the website
-          "owner": true,                             may open Settings and use any folder (optional)
+          "owner": true,                             may open Settings and is told about mistakes in this file (optional)
           "limit": { "5h": 20, "weekly": 20 },       percent of the whole plan, or one number for both
           "ssh_keys": ["ssh-ed25519 AAAA... laptop"] one or more public keys
         }
@@ -24,7 +24,7 @@ Accounts are defined in one file on the server, `/etc/jakelaudi/users.json`. Onl
 (The explanations are not part of the file. `users.example.json` is a clean copy to start from.)
 
 Changes apply within seconds, without a restart. If the file has a mistake, the last good version stays in force and
-Settings shows what is wrong. Removing a key signs that person out; removing a person stops their sessions but keeps
+the owner sees what is wrong above the limits in the sidebar. Removing a key signs that person out; removing a person stops their sessions but keeps
 them, in case the account comes back.
 
     nano /etc/jakelaudi/users.json
@@ -41,16 +41,20 @@ The sidebar has two tabs. **Chat** is an ordinary conversation with Claude: no p
 can read its own attachments and search the web, nothing else; it can't run commands or change files. **Coding** is a
 Claude Code session in a project folder, with every tool. Both count toward the same limits.
 
-A coding session's folder is typed in, or picked with **Browse…**, which lists the folders on the server: members see
-only their own projects folder, the owner can go anywhere except the app's data and sign-ins. Naming a new folder
-there creates it when the session starts.
+A coding session works in a folder of the person's own projects folder (`/home/claude/projects/<name>`), typed in or
+picked with **Browse**. Everyone, the owner too, sees only that folder and the folders inside it, and can make a new
+one there with **New folder**. Naming a folder that doesn't exist yet creates it when the session starts.
 
 Claude asks before it changes files or runs commands, and each approval is for that one action: nobody can switch to a
 mode that skips the questions or allow something "from now on". Dangerous actions are refused before anyone is asked
 (see Security). Claude may still plan before it acts; approving a plan doesn't loosen anything.
 
+While Claude thinks, a **Thinking** line counts the seconds and shows a summary of its reasoning as it streams.
+Afterwards the reasoning is kept, folded, as **Thought for 12s**.
+
 The profile at the top right shows who is signed in and has the theme (Auto, Light, Dark; kept in that browser) and
-Sign out. Settings, for the owner, is at the bottom left.
+Sign out. Settings, for the owner, is at the bottom left and holds only the default model for new chats and new
+coding sessions.
 
 ## Models
 
@@ -60,8 +64,15 @@ version is used as soon as Claude Code knows it; older versions and other models
 set to one moves to Auto. The list shows Anthropic's API prices and how much of your own limits you used with each
 model. The prices are in `server/models.py`; a Claude plan isn't billed by them.
 
-The helper is Claude Haiku unless Settings names another Claude model or an OpenAI-compatible endpoint such as
-OpenRouter, whose cheapest models are listed there.
+The helper runs on OpenRouter when the server has a key for it, so it costs nothing of the Claude limits; its use is
+billed to that key and shown at the bottom of the model list. Without a key it is Claude Haiku, counted in the limits.
+As root on the server:
+
+    ./deploy/helper-key.sh             # paste the key (it is checked with OpenRouter first)
+    ./deploy/helper-key.sh remove      # back to Claude Haiku
+
+The key is kept in `/etc/jakelaudi/openrouter.key`, readable by root and the app only. The model is
+`anthropic/claude-haiku-5.5`; another OpenRouter model can be set with `JAK_HELPER_MODEL` in the service's environment.
 
 ## Languages
 
@@ -92,7 +103,8 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
     ./deploy/install.sh                  # as root; keeps accounts and sessions
     journalctl -u jakelaudi -f           # log
 
-- Code: `/opt/jakelaudi` (owned by root). Accounts: `/etc/jakelaudi/users.json`. Data: `/var/lib/jakelaudi`. Projects: `/home/claude/projects/<name>`.
+- Code: `/opt/jakelaudi` (owned by root). Accounts: `/etc/jakelaudi/users.json`. Helper key: `/etc/jakelaudi/openrouter.key`.
+  Data: `/var/lib/jakelaudi`. Projects: `/home/claude/projects/<name>`.
 - `/etc/caddy/jakelaudi.caddy` is imported at the end of `/etc/caddy/Caddyfile`. If that file is replaced by the
   mentora deployment, add the import line again.
 
@@ -113,8 +125,8 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
 ## Limits
 
 A limit of 20% means 20% of the whole plan's window, and that share is what the person sees as their 100%: the
-sidebar counts down from 100% left to 0%, so with a 20% limit, using 5% of the plan shows as 25% used and 75% left.
-If the whole plan runs out first, what is left goes down with it. Only the owner also sees the whole plan's use.
+sidebar counts down from 100% left to 0%, so with a 20% limit, using 5% of the plan leaves 75%. If the whole plan runs
+out first, what is left goes down with it. When less than a fifth is left, the time it resets shows under it.
 
 The plan has one meter, so what it moves by is split
 equally between the turns running in this app at that moment. If Claude is used elsewhere on the same plan
@@ -131,7 +143,7 @@ The usage request is marked experimental by Anthropic and may change with a Clau
   processes; disk, firewall, container, package and account tools; scheduling commands; ssh, nc and raw network
   connections; fetching addresses on the server or its private network; piping downloads into a shell; deleting a
   whole project, home or system folder; destructive Git commands (force push, `reset --hard`, deleting branches);
-  reading or changing the app's data, the accounts file, the Claude sign-in and other credentials; changing the app's
+  reading or changing the app's data, the accounts file, the helper's key, the Claude sign-in and other credentials; changing the app's
   code, Git hooks or Claude Code's settings; writing outside the project folders; and, for members, any other
   account's folder. Refused calls show as **Blocked** with the reason.
 - Projects can't loosen this: their Claude Code hooks are switched off and the permission modes that skip approvals

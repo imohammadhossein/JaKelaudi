@@ -135,7 +135,7 @@ def test_access_rules(owner, member):
     anon = client()
     assert anon.get("/sessions").status_code == 401
     assert httpx.post(URL + "/api/login", json={"name": "boss", "password": PW}).status_code == 403  # no header
-    assert member.get("/settings").status_code == member.get("/settings/helper-models").status_code == 403
+    assert member.get("/settings").status_code == member.put("/settings", json={"code_model": "opus"}).status_code == 403
     # Nothing in the interface can change who may sign in or how much they may use.
     for method, path in (("GET", "/users"), ("POST", "/users"), ("PATCH", "/users/1"), ("DELETE", "/users/2"), ("POST", "/join")):
         assert owner.request(method, path, json={"cap_5h": 100}).status_code in (404, 405)
@@ -186,12 +186,12 @@ def test_accounts_file(home, owner, member):
                      ('{"users": [{"user": "boss", "limits": 5, "ssh_keys": []}]}', "unknown field 'limits'")):
         accounts(home, bad)
         time.sleep(2.6)
-        assert why in owner.get("/settings").json()["accounts_error"]
+        assert why in owner.get("/limits").json()["accounts_error"] and guest.get("/limits").json()["accounts_error"] is None
         assert guest.get("/limits").json()["windows"]["five_hour"]["cap"] == 7
     # Taking a key away signs that person out; the other key still works with the same password.
     accounts(home, [*base, person(home, "lee", 9, ["ec_key"])])
     time.sleep(2.6)
-    assert guest.get("/sessions").status_code == 401 and owner.get("/settings").json()["accounts_error"] is None
+    assert guest.get("/sessions").status_code == 401 and owner.get("/limits").json()["accounts_error"] is None
     assert login(client(), "lee", home / "rsa_key").status_code == 400 and login(guest, "lee", home / "ec_key").status_code == 200
     # Changing the database instead of the file doesn't last.
     db_run(home, "UPDATE users SET cap_5h=100, role='owner' WHERE name='lee'")
@@ -316,26 +316,38 @@ def test_safety_rules(home, owner, member):
     assert asked(r)["tool"] == "Write" and not (home / "hook-ran").exists()
     member.post(f"/sessions/{sid}/stop")
     wait(member, sid, idle())
-    # Members can't start sessions in someone else's folder, and nobody in the app's data or a system folder.
-    for c, cwd in ((member, "../boss"), (member, str(home / "workspaces")), (owner, str(home / "data")), (owner, "/etc"), (owner, "/")):
+    # Everyone works in their own projects folder: not in someone else's, the app's data or a system folder.
+    for c, cwd in ((member, "../boss"), (member, str(home / "workspaces")), (owner, str(home / "workspaces/kim")), (owner, str(home)),
+                   (owner, str(home / "data")), (owner, "/etc"), (owner, "/")):
         assert c.post("/sessions", json={"cwd": cwd}).status_code == 403, cwd
 
 
 def test_folder_browser(home, owner, member):
-    (home / "workspaces/kim/site/assets").mkdir(parents=True, exist_ok=True)
-    (home / "workspaces/kim/.hidden").mkdir(exist_ok=True)
+    kim = home / "workspaces/kim"
+    (kim / "site/assets").mkdir(parents=True, exist_ok=True)
+    (kim / ".hidden").mkdir(exist_ok=True)
+    (kim / "elsewhere").symlink_to(home / "workspaces/boss")
     r = member.get("/folders").json()
-    assert r["path"] == str(home / "workspaces/kim") and r["up"] is None and r["problem"] is None
-    assert "site" in r["folders"] and ".hidden" not in r["folders"]
-    assert member.get("/folders", params={"path": "site"}).json()["folders"] == ["assets"]
-    # Members stay in their own folder; the owner can go up, but not into the app's data.
-    assert member.get("/folders", params={"path": str(home / "workspaces/boss")}).json()["path"] == str(home / "workspaces/kim")
-    up = owner.get("/folders", params={"path": str(home / "workspaces")}).json()
-    assert {"boss", "kim"} <= set(up["folders"]) and up["up"] == str(home)
-    top = owner.get("/folders", params={"path": str(home)}).json()
-    assert "data" not in top["folders"] and "workspaces" in top["folders"] and top["problem"]
-    assert owner.get("/folders", params={"path": str(home / "data")}).status_code == 403
-    assert owner.get("/folders", params={"path": str(home / "nowhere")}).status_code == 404
+    assert r["path"] == str(kim) and r["up"] is None and r["problem"] is None
+    assert "site" in r["folders"] and ".hidden" not in r["folders"] and "elsewhere" not in r["folders"]
+    site = member.get("/folders", params={"path": "site"}).json()
+    assert site["folders"] == ["assets"] and site["up"] == str(kim)
+    # Everyone, the owner too, sees only their own projects folder and what is inside it.
+    for c, path in ((member, home / "workspaces/boss"), (member, "elsewhere"), (member, ".."), (owner, home / "workspaces"), (owner, home),
+                    (owner, home / "data"), (owner, "/etc"), (owner, "/")):
+        assert c.get("/folders", params={"path": str(path)}).status_code == 403, path
+    assert owner.get("/folders", params={"path": "nowhere"}).status_code == 404
+    # New folders are made where the person is, with a plain name.
+    made = member.post("/folders", json={"path": str(kim / "site"), "name": "  new   page "})
+    assert made.json() == {"path": str(kim / "site/new page")} and (kim / "site/new page").is_dir()
+    assert member.post("/folders", json={"path": "site", "name": "new page"}).status_code == 409
+    for bad in ("", ".", "..", ".git", "a/b", "a\\b", "bell\x07", "x" * 81):
+        assert member.post("/folders", json={"path": "site", "name": bad}).status_code == 400, bad
+    for parent in (home / "workspaces/boss", "../boss", "elsewhere", "/tmp"):
+        assert member.post("/folders", json={"path": str(parent), "name": "mine"}).status_code == 403, parent
+    assert member.post("/folders", json={"path": "missing", "name": "x"}).status_code == 404
+    assert not (home / "workspaces/boss/mine").exists() and not Path("/tmp/mine").exists()
+    (kim / "elsewhere").unlink()
 
 
 def test_translation(home, owner):
@@ -454,27 +466,62 @@ def test_models(home, owner):
         assert sum(u[win] for u in v["models"].values()) == pytest.approx(v["windows"][win]["used"], abs=0.1)
 
 
-def test_helper(owner, member):
+def test_helper(home, owner, member):
     sid = new(owner)
     d = owner.post("/improve", json={"text": "make hello script plz", "session": sid})
     assert d.status_code == 200 and d.text.startswith("Create `hello.py`") and d.headers["x-jak-lang"] == "English"
     assert not owner.get(f"/sessions/{sid}").json()["messages"]  # nothing was sent to Claude Code
     assert member.post("/improve", json={"text": "x", "session": sid}).status_code == 404
-    s = {"helper_provider": "openrouter", "openrouter_endpoint": f"http://127.0.0.1:{PORT + 1}/router"}
-    assert owner.put("/settings", json={"openrouter_endpoint": "http://example.com"}).status_code == 400
-    owner.put("/settings", json={**s, "openrouter_key": "sk-or-bad"})
-    assert "No auth credentials" in owner.post("/settings/test").json()["detail"]
+    # Without a key the helper is Claude Haiku. With one, it is the model on OpenRouter, billed to that key.
+    assert owner.get("/sessions").json()["helper"]["via"] == "claude"
+    key = home / "openrouter.key"
+    key.write_text("sk-or-bad\n")
     assert "No auth credentials" in owner.post("/improve", json={"text": "x"}).json()["detail"]
-    saved = owner.put("/settings", json={"openrouter_key": "sk-or-test"}).json()
-    assert "sk-or-test" not in json.dumps(saved) and saved["openrouter_key_hint"] == "…test"
-    assert owner.post("/settings/test").json()["reply"] == "Hello from the router."
-    assert [m["id"] for m in owner.get("/settings/helper-models").json()] == ["tiny/model", "mid/model", "dear/model", "gift/model:free"]
+    key.write_text("sk-or-test\n")
+    before = owner.get("/limits").json()["models"].get("tiny/model", {"tokens": 0, "cost": 0})
+    d = owner.post("/improve", json={"text": "یک اسکریپت سلام بساز"})
+    assert d.headers["x-jak-lang"] == "Persian" and d.text.startswith("Create `hello.py`")
+    assert owner.get("/sessions").json()["helper"] == {"via": "openrouter", "id": "tiny/model", "name": "Tiny Model", "price": [0.02, 0.03]}
     u = owner.get("/limits").json()["models"]["tiny/model"]
-    assert (u["source"], u["tokens"], u["cost"], u["five_hour"]) == ("openrouter", 120, 0.0012, 0)
-    # The key is not carried to a different endpoint.
-    owner.put("/settings", json={"openrouter_endpoint": "https://elsewhere.example/v1"})
-    assert owner.get("/settings").json()["openrouter_key_hint"] == ""
-    owner.put("/settings", json={"helper_provider": "claude"})
+    assert (u["source"], u["tokens"] - before["tokens"], round(u["cost"] - before["cost"], 4), u["five_hour"]) == ("openrouter", 120, 0.0012, 0)
+    # A choice made on OpenRouter costs nothing of the Claude limits.
+    sid = new(owner, model="auto")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER the small change in the readme"})
+    r = wait(owner, sid, idle())
+    assert of(r, "model")[0]["model"] == "haiku" and owner.get("/limits").json()["models"]["tiny/model"]["tokens"] - before["tokens"] == 240
+    # Nothing about the helper is in Settings any more; only the default models are, and only real ones.
+    assert owner.get("/settings").json() == {"code_model": "auto", "chat_model": "auto"}
+    assert owner.put("/settings", json={"code_model": "gpt-9"}).status_code == 400
+    assert owner.put("/settings", json={"chat_model": "sonnet", "openrouter_key": "sk-or-x"}).json() == {"code_model": "auto", "chat_model": "sonnet"}
+    owner.put("/settings", json={"chat_model": "auto"})
+    key.unlink()
+    assert owner.get("/sessions").json()["helper"]["via"] == "claude"
+
+
+def test_thinking(owner):
+    cookie = "; ".join(f"{k}={v}" for k, v in owner.cookies.items())
+
+    async def go():
+        async with websockets.connect(f"ws://127.0.0.1:{PORT}/ws", additional_headers={"Cookie": cookie, "Origin": URL}) as ws:
+            sid = await asyncio.to_thread(new, owner)
+            await asyncio.to_thread(lambda: owner.post(f"/sessions/{sid}/messages", json={"text": "THINK first, then answer"}))
+            seen, thought = [], ""
+            while "turn" not in seen:
+                e = json.loads(await asyncio.wait_for(ws.recv(), 30))
+                if e.get("sid") == sid:
+                    seen.append(e["message"]["type"] if e["t"] == "message" else e["t"])
+                    thought += e["text"] if e["t"] == "delta" and e["kind"] == "thinking" else ""
+            # Claude says when it starts thinking, its reasoning streams, and then it is kept with how long it took.
+            assert seen.index("thinking") < seen.index("delta") and "**Weighing the request**" in thought
+            return sid
+    sid = asyncio.run(go())
+    r = wait(owner, sid, idle())
+    t = of(r, "thinking")
+    assert len(t) == 1 and t[0]["text"].startswith("**Weighing the request**") and 1 < t[0]["seconds"] < 30
+    assert of(r, "text")[-1]["text"] == "Here is the answer, after thinking it through."
+    # Claude Code asked the API for readable summaries of its reasoning.
+    sent = httpx.get(f"http://127.0.0.1:{PORT + 1}/calls").json()
+    assert {"type": "adaptive", "display": "summarized"} in [c["thinking"] for c in sent if c["tools"]], sent[-3:]
 
 
 def five_hour(*people):

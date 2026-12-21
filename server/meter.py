@@ -13,6 +13,7 @@ from datetime import datetime
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
 from . import db, models
+from .accounts import accounts
 from .config import CLAUDE_BIN, DATA
 from .hub import hub
 
@@ -123,6 +124,7 @@ class Meter:
     def view(self, user):
         """What one account sees."""
         out = {"account": self.account, "at": self.at, "windows": {},
+               "accounts_error": accounts.error if user["role"] == "owner" else None,
                "catalog": models.catalog(),
                "models": models.usage(user["id"], self.since("five_hour"), self.since("seven_day"))}
         if not self.snap:

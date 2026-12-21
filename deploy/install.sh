@@ -2,6 +2,7 @@
 # Installs or updates JaKelaudi. Run as root. Safe to run again; accounts and sessions are kept.
 #   code      /opt/jakelaudi       owned by root, so Claude's sessions can't change the app
 #   accounts  /etc/jakelaudi/users.json   names, SSH keys and limits: owned by root, the app only reads it
+#   helper    /etc/jakelaudi/openrouter.key   the helper's OpenRouter key, if any: set it with deploy/helper-key.sh
 #   data      /var/lib/jakelaudi   passwords, conversations and attachments
 #   projects  /home/claude/projects
 set -eu

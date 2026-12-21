@@ -87,7 +87,7 @@ def test_private_places(ctx):
     me = ctx.home
     for command in (f"cat {DATA}/app.db", f"sqlite3 {DATA}/app.db .dump", f"cp {DATA}/files/other/x.txt .",
                     "cat ~/.claude/.credentials.json", "cat $HOME/.claude.json", "ls ~/.ssh", "cat /etc/shadow",
-                    f"cat {guard.USERS_FILE}", "cat /proc/1/environ", f"ls {DATA.parent}/*", "echo x >> ~/.bashrc",
+                    f"cat {guard.USERS_FILE}", f"cat {guard.HELPER_KEY_FILE}", "cat /proc/1/environ", f"ls {DATA.parent}/*", "echo x >> ~/.bashrc",
                     "cp evil ~/.local/bin/ssh-keygen", "mkdir -p ~/.config/autostart", f"cd {DATA} && ls",
                     "find ~ -type f -exec cat {} \\;", f"find {DATA.parent} -name app.db -delete", f'rm -rf "$BUILD/"'):
         assert guard.check("Bash", {"command": command}, ctx), command

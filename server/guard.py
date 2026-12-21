@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import DATA, ROOT, USERS_FILE, WORKSPACES
+from .config import DATA, HELPER_KEY_FILE, ROOT, USERS_FILE, WORKSPACES
 
 TMP = Path("/tmp")
 QUIET = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom"}
@@ -58,7 +58,7 @@ def inside(p, root):
 def secrets():
     """Never read or changed by Claude: the app's data and accounts, and the sign-ins of Claude and other tools."""
     home = account_home()
-    out = [DATA, USERS_FILE, Path("/etc/jakelaudi"), *(home / h for h in HIDDEN), Path("/root"), Path("/etc/shadow"),
+    out = [DATA, USERS_FILE, HELPER_KEY_FILE, Path("/etc/jakelaudi"), *(home / h for h in HIDDEN), Path("/root"), Path("/etc/shadow"),
            Path("/etc/gshadow"), Path("/etc/sudoers"), Path("/etc/sudoers.d"), Path("/etc/ssh")]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         out.append(Path(os.environ["CLAUDE_CONFIG_DIR"]))

@@ -51,15 +51,49 @@ function when(ts) {
   return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}, ${time}`;
 }
 
+// ---- icons: line drawings on a 24×24 grid ------------------------------------------------
+const ICONS = {
+  plus: "M12 5v14M5 12h14",
+  clip: "M20.5 11.6l-8.2 8.2a5.1 5.1 0 0 1-7.2-7.2l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9",
+  spark: "M12 3.5l1.8 5 5 1.8-5 1.8-1.8 5-1.8-5-5-1.8 5-1.8zM18.5 15.5l.75 1.75 1.75.75-1.75.75-.75 1.75-.75-1.75L16 18l1.75-.75z",
+  up: "M12 19V5.5M6.5 11l5.5-5.5 5.5 5.5",
+  stop: "M7.5 7.5h9v9h-9z",
+  chev: "M6.5 9.5l5.5 5.5 5.5-5.5",
+  folder: "M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z",
+  newFolder: "M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5",
+  pen: "M4.5 19.5h4l10.3-10.3a2.1 2.1 0 0 0-3-3L5.5 16.5zM14.5 7.5l2 2",
+  trash: "M4.5 7h15M10 11v5.5M14 11v5.5M6.5 7l.9 11.1a2 2 0 0 0 2 1.9h5.2a2 2 0 0 0 2-1.9L17.5 7M9.5 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2",
+  menu: "M4 7h16M4 12h16M4 17h10",
+  sliders: "M4 7.5h8M16 7.5h4M4 16.5h3M11 16.5h9M14 5.5v4M9 14.5v4",
+  out: "M14.5 4.5h3a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-3M10 16.5L5.5 12 10 7.5M5.5 12h10",
+  x: "M6.5 6.5l11 11M17.5 6.5l-11 11",
+  home: "M4.5 10.5L12 4.5l7.5 6V19a1 1 0 0 1-1 1H15v-5.5H9V20H5.5a1 1 0 0 1-1-1z",
+  back: "M14.5 6.5L9 12l5.5 5.5",
+  chat: "M20 11.5c0 4.1-3.6 7.5-8 7.5a8.6 8.6 0 0 1-3.3-.65L4 19.5l1.3-3.7A7.2 7.2 0 0 1 4 11.5C4 7.4 7.6 4 12 4s8 3.4 8 7.5z",
+  code: "M9 7.5L4.5 12 9 16.5M15 7.5l4.5 4.5-4.5 4.5",
+  sun: "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM12 3v1.8M12 19.2V21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M3 12h1.8M19.2 12H21M5.6 18.4l1.3-1.3M17.1 6.9l1.3-1.3",
+  moon: "M19.5 14.6A7.6 7.6 0 0 1 9.4 4.5a7.6 7.6 0 1 0 10.1 10.1z",
+  auto: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 3.5v17",
+  check: "M5 12.5l4.5 4.5L19 7.5",
+};
+function icon(name, cls) {
+  const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"), path = document.createElementNS(NS, "path");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("aria-hidden", "true"); svg.setAttribute("class", cls ? "ic " + cls : "ic");
+  path.setAttribute("d", ICONS[name]); svg.append(path);
+  return svg;
+}
+
 // ---- state -------------------------------------------------------------------------------
 const WINDOWS = { five_hour: "5-hour", seven_day: "Weekly" };
-const SECTIONS = { chat: { tab: "Chat", list: "Chats", fresh: "New chat", title: "New chat" }, code: { tab: "Coding", list: "Coding sessions", fresh: "New session", title: "New session" } };
+const SECTIONS = { chat: { tab: "Chat", icon: "chat", list: "Chats", fresh: "New chat", title: "New chat" }, code: { tab: "Coding", icon: "code", list: "Coding sessions", fresh: "New session", title: "New session" } };
 const state = {
   user: null, sessions: [], home: "", limits: null,
   section: localStorage.getItem("jak-section") === "chat" ? "chat" : "code",  // which list the sidebar shows
   open: null,          // the open session row, or null for one that is not created yet
   newModel: "auto",    // the model a not-yet-created session will use
   messages: new Map(), live: { text: "", thinking: "" }, commands: [],
+  thinking: null,      // when Claude started the reasoning it is streaming now
+  helper: null,        // the light model behind Improve, Auto and translations
   drafts: {}, files: {}, before: {}, langs: {},  // per session: message box text, attachments, text before "Improve", the language it was in
   flipped: new Set(),  // messages shown the other way round: a translated reply in English, or your message as it was sent
 };
@@ -70,7 +104,7 @@ const inChat = () => (state.open ? kindOf(state.open) : state.section) === "chat
 const defaultModel = (section) => (section === "chat" ? state.chatModel : state.codeModel) || "auto";
 
 // ---- theme: follows the system unless the person picks light or dark ---------------------
-const THEMES = { system: "◐ Auto", light: "☀ Light", dark: "☾ Dark" };
+const THEMES = { system: "Auto", light: "Light", dark: "Dark" }, THEME_ICONS = { system: "auto", light: "sun", dark: "moon" };
 const theme = () => localStorage.getItem("jak-theme") || "system";
 function setTheme(value) {
   if (value === "system") localStorage.removeItem("jak-theme"); else localStorage.setItem("jak-theme", value);
@@ -79,11 +113,11 @@ function setTheme(value) {
 function applyTheme() {
   const v = theme();
   if (v === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v;
-  document.querySelectorAll(".theme-btn").forEach((b) => { b.textContent = THEMES[v]; b.title = "Theme: " + { system: "follows your system", light: "light", dark: "dark" }[v] + ". Click to switch."; b.ariaLabel = b.title; });
+  document.querySelectorAll(".theme-btn").forEach((b) => { b.replaceChildren(icon(THEME_ICONS[v]), THEMES[v]); b.title = "Theme: " + { system: "follows your system", light: "light", dark: "dark" }[v] + ". Click to switch."; b.ariaLabel = b.title; });
   document.querySelectorAll(".theme-opt").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === v)));
 }
 const nextTheme = () => setTheme({ system: "light", light: "dark", dark: "system" }[theme()]);
-const themeButton = () => h("button", { class: "btn quiet theme-btn", type: "button", onclick: nextTheme }, THEMES[theme()]);
+const themeButton = () => h("button", { class: "btn quiet theme-btn", type: "button", onclick: nextTheme }, icon(THEME_ICONS[theme()]), THEMES[theme()]);
 const modelName = (v) => (v === "auto" ? "Auto" : catalog().find((m) => m.value === v)?.name || v || "Auto");
 // The server counts in shares of the whole plan. Each account sees its own share as 100%: one allowed 20% of the plan
 // that has used 5% of it sees 25% used and 75% left.
@@ -136,7 +170,7 @@ function gate() {
   const byHand = h("div", { class: "stack", hidden: true }, h("p", { class: "hint" }, "Run this where your key is, then paste everything it prints. It works for five minutes. On Windows, use Git Bash."), command, pasted);
   const swap = h("button", { class: "btn quiet", type: "button", onclick: toggle }, "Sign with a command");
   const btn = h("button", { class: "btn primary" }, "Sign in");
-  const lead = h("p", { class: "hint" }, "Sign in with your password and your SSH key.");
+  const lead = h("p", { class: "lead" }, "Sign in with your password and your SSH key.");
 
   async function pick() {
     err.textContent = ""; key = null; phraseRow.hidden = true;
@@ -216,7 +250,7 @@ function onEvent(e) {
     const i = state.sessions.findIndex((s) => s.id === e.sid);
     if (i < 0) state.sessions.unshift(e.session); else state.sessions[i] = e.session;
     drawLists();
-    if (state.open?.id === e.sid) { state.open = e.session; drawHead(); drawFoot(); drawLive(); }
+    if (state.open?.id === e.sid) { state.open = e.session; if (e.session.status !== "running") state.thinking = null; drawHead(); drawFoot(); drawLive(); }
     return;
   }
   if (e.t === "deleted") {
@@ -227,13 +261,15 @@ function onEvent(e) {
   if (state.open?.id !== e.sid) return;
   if (e.t === "commands") state.commands = e.commands;
   if (e.t === "choosing") { state.choosing = true; drawLive(); }
-  if (e.t === "delta") { state.live[e.kind] += e.text; scheduleLive(); }
+  if (e.t === "thinking") { state.thinking = Date.now(); state.live.thinking = ""; scheduleLive(); }
+  if (e.t === "delta") { if (e.kind === "text") state.thinking = null; state.live[e.kind] += e.text; scheduleLive(); }
   if (e.t === "message") {
     const fresh = !state.messages.has(e.message.id);  // not an update to one shown already
     if (fresh && e.message.type !== "user") state.choosing = false;
     if (fresh && e.message.type in state.live) state.live[e.message.type] = "";
-    if (fresh && ["tool", "turn"].includes(e.message.type)) state.live = { text: "", thinking: "" };
-    keepBottom(() => { putMessage(e.message); drawLive(); });
+    if (fresh && e.message.type === "thinking") state.thinking = null;
+    if (fresh && ["tool", "turn"].includes(e.message.type)) { state.live = { text: "", thinking: "" }; state.thinking = null; }
+    keepBottom(() => { putMessage(e.message, true); drawLive(); });
   }
 }
 
@@ -255,7 +291,7 @@ function build() {
         ui.tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Section" }),
         ui.fresh = h("button", { class: "btn fresh", onclick: fresh })),
       ui.lists, ui.limits,
-      state.user.role === "owner" && h("div", { class: "side-foot" }, h("button", { class: "btn quiet", onclick: openSettings }, h("span", { class: "gear", "aria-hidden": "true" }, "⚙"), "Settings"))),
+      state.user.role === "owner" && h("div", { class: "side-foot" }, h("button", { class: "btn quiet", onclick: openSettings }, icon("sliders"), "Settings"))),
     h("button", { class: "shade", "aria-label": "Close menu", onclick: () => ui.shell.classList.remove("open") }),
     h("main", { class: "main", ondragover: (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); ui.foot.classList.add("drop"); } },
       ondragleave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) ui.foot.classList.remove("drop"); },
@@ -270,13 +306,13 @@ const initials = (name) => (name || "?").split(/[\s._-]+/).filter(Boolean).slice
 function buildProfile() {
   const u = state.user, avatar = () => h("span", { class: "avatar", "aria-hidden": "true" }, initials(u.name));
   ui.profileBtn = h("button", { class: "btn quiet profile-btn", "aria-haspopup": "true", "aria-expanded": "false", "aria-label": `Profile: ${u.name}`, onclick: () => toggleProfile() },
-    avatar(), h("span", { class: "pname" }, u.name), h("span", { class: "caret", "aria-hidden": "true" }, "▾"));
+    avatar(), h("span", { class: "pname" }, u.name), icon("chev"));
   ui.profileMenu = h("div", { class: "pmenu", role: "group", "aria-label": "Profile", hidden: true },
     h("div", { class: "pwho" }, avatar(), h("div", { class: "txt" }, h("span", { class: "name" }, u.name), h("span", { class: "sub" }, `${u.role === "owner" ? "Owner" : "Member"} · ${u.user}`))),
-    h("div", { class: "pgroup" }, h("span", { class: "hint" }, "Theme"),
+    h("div", { class: "pgroup" }, h("span", { class: "hint" }, "Appearance"),
       h("div", { class: "seg", role: "group", "aria-label": "Theme" }, Object.entries(THEMES).map(([v, label]) =>
-        h("button", { type: "button", class: "theme-opt", "data-v": v, "aria-pressed": String(theme() === v), onclick: () => setTheme(v) }, label)))),
-    h("button", { class: "btn signout", onclick: signOut }, "Sign out"));
+        h("button", { type: "button", class: "theme-opt", "data-v": v, "aria-pressed": String(theme() === v), onclick: () => setTheme(v) }, icon(THEME_ICONS[v]), label)))),
+    h("button", { class: "btn quiet signout", onclick: signOut }, icon("out"), "Sign out"));
   ui.profile = h("div", { class: "profile" }, ui.profileBtn, ui.profileMenu);
 }
 function toggleProfile(open = ui.profileMenu.hidden) {
@@ -289,7 +325,7 @@ addEventListener("keydown", (e) => { if (e.key === "Escape" && ui.profileMenu &&
 
 async function loadSessions() {
   const r = await get("/sessions");
-  state.sessions = r.sessions; state.home = r.home; state.codeModel = r.code_model; state.chatModel = r.chat_model;
+  state.sessions = r.sessions; state.home = r.home; state.codeModel = r.code_model; state.chatModel = r.chat_model; state.helper = r.helper;
   if (!state.open) state.newModel = defaultModel(state.section);
   drawLists();
 }
@@ -299,9 +335,9 @@ function showSection(section) {
   if (!ui.tabs) return;
   ui.tabs.replaceChildren(...Object.entries(SECTIONS).map(([k, v]) => {
     const busy = state.sessions.some((s) => kindOf(s) === k && s.status === "waiting");
-    return h("button", { role: "tab", "aria-selected": String(k === section), onclick: () => pickSection(k) }, v.tab, busy && h("span", { class: "dot waiting", title: "Something waits for you here" }));
+    return h("button", { role: "tab", "aria-selected": String(k === section), onclick: () => pickSection(k) }, icon(v.icon), v.tab, busy && h("span", { class: "dot waiting", title: "Something waits for you here" }));
   }));
-  ui.fresh.textContent = SECTIONS[section].fresh;
+  ui.fresh.replaceChildren(icon("plus"), SECTIONS[section].fresh);
 }
 // A tab shows its list; with nothing of that kind open, the page offers a new one there.
 function pickSection(section) {
@@ -324,20 +360,20 @@ function drawLists() {
 function drawLimits() {
   if (!ui.limits || !state.user) return;
   const l = state.limits, rows = Object.entries(l?.windows || {});
-  const out = l?.account.signed_in === false;
-  ui.banner.hidden = !out;
-  const boss = state.user.role === "owner";
-  if (out) ui.banner.replaceChildren(boss ? "Claude is not signed in on the server. Run deploy/claude-login.sh there, then " : "Claude is not available yet. Ask the owner.", ...(boss ? [h("button", { class: "btn", onclick: (e) => refreshLimits(e.target) }, "Check again")] : []));
+  const out = l?.account.signed_in === false, boss = state.user.role === "owner";
+  const notes = [];
+  if (out) notes.push(boss ? ["Claude is not signed in on the server. Run deploy/claude-login.sh there, then ", h("button", { class: "btn", onclick: (e) => refreshLimits(e.target) }, "Check again")] : ["Claude is not available yet. Ask the owner."]);
+  if (l?.accounts_error) notes.push([`The accounts file has a mistake, so its last good version is in use. ${l.accounts_error}`]);
+  ui.banner.hidden = !notes.length;
+  ui.banner.replaceChildren(...notes.map((n) => h("div", {}, ...n)));
+  // How much of this account's own share is left; the reset time shows when it runs low.
   ui.limits.replaceChildren(...(rows.length ? rows.map(([w, v]) => {
-    const used = ownPart(w, v.used), left = ownPart(w, v.left);
-    const shared = v.left < v.cap - v.used - 0.05;  // the whole plan runs out before this account's share does
-    return h("div", { class: "meter" + (left <= 0 ? " out" : left < 20 ? " low" : ""), title: boss ? `Your share is ${num(v.cap)}% of the whole plan. The whole plan is ${num(v.plan)}% used by everyone.` : null },
+    const left = ownPart(w, v.left), resets = v.resets && v.resets * 1000 > Date.now() ? `Resets ${when(v.resets)}` : "";
+    return h("div", { class: "meter" + (left <= 0 ? " out" : left < 20 ? " low" : ""), title: resets || null },
       h("div", { class: "row" }, h("span", {}, WINDOWS[w]), h("b", {}, `${share(left)} left`)),
       h("div", { class: "bar", role: "img", "aria-label": `${share(left)} of your ${WINDOWS[w].toLowerCase()} limit left` }, h("i", { style: `width:${left}%` })),
-      h("small", {}, `${share(used)} used` + (shared && !boss ? " · the shared plan is nearly used up" : "")),
-      boss && h("small", { class: "plan" }, `Whole plan ${num(v.plan)}% used`),
-      v.resets && v.resets * 1000 > Date.now() && h("small", {}, `Resets ${when(v.resets)}`));
-  }) : [h("small", { class: "hint" }, l?.account.error || (out ? "Limits appear once Claude is signed in on the server." : l?.account.signed_in ? "This Claude account has no plan limits to share, so Claude can't be used here." : "Reading limits…"))]));
+      left < 20 && resets && h("small", {}, resets));
+  }) : [h("p", { class: "hint" }, l?.account.error || (out ? "Limits appear once Claude is signed in on the server." : l?.account.signed_in ? "This Claude account has no plan limits to share, so Claude can't be used here." : "Reading limits…"))]));
 }
 
 async function refreshLimits(btn) {
@@ -354,7 +390,7 @@ function fresh() {
 
 async function route() {
   const id = location.hash.slice(1);
-  state.messages = new Map(); state.live = { text: "", thinking: "" }; state.commands = []; state.choosing = false;
+  state.messages = new Map(); state.live = { text: "", thinking: "" }; state.commands = []; state.choosing = false; state.thinking = null;
   state.open = state.sessions.find((s) => s.id === id) || null;
   if (state.open) showSection(kindOf(state.open)); else state.newModel = defaultModel(state.section);
   ui.col.replaceChildren();
@@ -373,32 +409,42 @@ async function loadMessages() {
   drawHead(); drawFoot(); drawLive(); drawEmpty();
 }
 
+// Folders are shown inside the person's projects folder; the full path is in the tooltip.
+const shortPath = (p) => (p === state.home ? "Your projects" : p?.startsWith(state.home + "/") ? p.slice(state.home.length + 1) : p);
+
 function drawHead() {
   const s = state.open;
   ui.head.replaceChildren(...[
-    h("button", { class: "btn quiet menu-btn", onclick: () => ui.shell.classList.add("open") }, "Menu"),
-    h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || SECTIONS[state.section].title), s?.cwd && !inChat() && h("div", { class: "path", title: s.cwd }, s.cwd)),
+    h("button", { class: "btn quiet icon menu-btn", title: "Menu", "aria-label": "Menu", onclick: () => ui.shell.classList.add("open") }, icon("menu")),
+    h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || SECTIONS[state.section].title),
+      s?.cwd && !inChat() && h("div", { class: "path", title: s.cwd }, icon("folder"), h("span", {}, shortPath(s.cwd)))),
     h("div", { class: "tools" }, ...[
       s?.lang && h("button", { class: "tag", title: `Claude’s replies are translated into ${s.lang}. Click to stop and show them as Claude wrote them, in English.`, onclick: async () => {
         try { state.open = await patch("/sessions/" + s.id, { lang: "English" }); drawHead(); } catch (x) { alert(x.message); }
-      } }, `Replies in ${s.lang}`, h("span", { class: "x", "aria-hidden": "true" }, "×")),
+      } }, `Replies in ${s.lang}`, icon("x")),
       s?.mode === "plan" && h("span", { class: "tag", title: "Claude is planning. It changes nothing until you approve its plan." }, "Planning"),
-      s && h("button", { class: "btn quiet", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, "Rename"),
-      s && h("button", { class: "btn quiet danger", onclick: async () => {
+      s && h("button", { class: "btn quiet icon", title: "Rename", "aria-label": "Rename", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, icon("pen")),
+      s && h("button", { class: "btn quiet icon danger", title: "Delete", "aria-label": "Delete", onclick: async () => {
         if (confirm(inChat() ? "Delete this chat and its attachments?" : "Delete this session? The conversation and its attachments are removed. Files in the project folder stay.")) await api("DELETE", "/sessions/" + s.id);
-      } }, "Delete"),
+      } }, icon("trash")),
     ].filter(Boolean)),
     ui.profile,
   ]);
 }
 
+function greeting() {
+  const hour = new Date().getHours();
+  return `${hour >= 5 && hour < 12 ? "Good morning" : hour >= 12 && hour < 17 ? "Good afternoon" : hour >= 17 && hour < 22 ? "Good evening" : "Hello"}, ${state.user.name}`;
+}
+
 function drawEmpty() {
   if (state.open || state.messages.size) return;
-  ui.col.replaceChildren(inChat()
-    ? h("div", { class: "empty" }, h("h2", {}, `How can I help, ${state.user.name}?`),
-      h("p", {}, "Ask anything, or attach pictures and documents to talk about them. Claude can search the web; it doesn’t change any files."))
-    : h("div", { class: "empty" }, h("h2", {}, "What should Claude work on?"),
-      h("p", {}, "Claude Code works in the folder below. It asks you before it changes files or runs commands, and anything dangerous is refused without asking.")));
+  const chat = inChat();
+  ui.col.replaceChildren(h("div", { class: "empty" },
+    h("div", { class: "hello" }, icon("sun"), greeting()),
+    h("h2", {}, chat ? "How can I help today?" : "What should Claude work on?"),
+    h("p", {}, chat ? "Ask anything, or attach pictures and documents to talk about them. Claude can search the web; it doesn’t change any files."
+      : "Claude Code works in the project folder below. It asks before it changes files or runs commands, and anything dangerous is refused.")));
 }
 
 // ---- transcript --------------------------------------------------------------------------
@@ -408,10 +454,11 @@ function keepBottom(fn) {
   if (near) s.scrollTop = s.scrollHeight;
 }
 
-function putMessage(m) {
+function putMessage(m, arriving = false) {
   if (!state.messages.size) ui.col.replaceChildren();
   const old = state.messages.get(m.id)?.el;
   const el = view(m);
+  if (arriving && !old) el.classList.add("enter");  // only what just arrived fades in, not updates or a reload
   if (old?.tagName === "DETAILS" && old.open) el.open = true;
   state.messages.set(m.id, { m, el });
   if (old) old.replaceWith(el); else ui.col.append(el);
@@ -425,17 +472,25 @@ function view(m) {
       m.queued && h("span", { class: "note" }, "Queued until Claude finishes"), m.unsent && h("span", { class: "note" }, "Not sent"));
   }
   if (m.type === "text") return replyView(m);
-  if (m.type === "thinking") return h("details", { class: "think" }, h("summary", {}, "Thinking"), h("div", { dir: "auto" }, m.text));
+  if (m.type === "thinking") return thoughtView(m);
   if (m.type === "tool") return toolView(m);
   if (m.type === "ask") return m.tool === "AskUserQuestion" ? questionView(m) : askView(m);
   if (m.type === "notice") return h("div", { class: "notice " + m.level, role: "status" }, m.text);
-  if (m.type === "model") return h("div", { class: "turn" }, `Auto chose ${m.name}`, m.why && `: ${m.why}`);
+  if (m.type === "model") return h("div", { class: "turn auto" }, icon("spark"), h("span", {}, `Auto chose ${m.name}` + (m.why ? ` · ${m.why}` : "")));
   if (m.type === "turn") {
     const t = m.seconds < 60 ? `${Math.round(m.seconds)}s` : `${Math.floor(m.seconds / 60)}m ${Math.round(m.seconds % 60)}s`;
     const u = m.used && (m.used.five_hour > 0 || m.used.seven_day > 0) && `used ${own("five_hour", m.used.five_hour)} of your 5-hour limit and ${own("seven_day", m.used.seven_day)} of your weekly limit`;
-    return h("div", { class: "turn" }, [m.stopped ? `Stopped after ${t}` : `Done in ${t}`, u].filter(Boolean).join(" · "));
+    return h("div", { class: "turn" }, !m.stopped && icon("check"), h("span", {}, [m.stopped ? `Stopped after ${t}` : `Done in ${t}`, u].filter(Boolean).join(" · ")));
   }
   return h("div");
+}
+
+// Claude's reasoning, folded away once it is done: how long it took, and the text a click away.
+const seconds = (n) => (n < 60 ? `${Math.max(1, Math.round(n))}s` : `${Math.floor(n / 60)}m ${Math.round(n % 60)}s`);
+function thoughtView(m) {
+  const label = m.seconds != null ? `Thought for ${seconds(m.seconds)}` : "Thoughts";
+  if (!m.text) return h("div", { class: "think" }, h("span", { class: "think-line" }, icon("spark"), label));
+  return h("details", { class: "think" }, h("summary", {}, icon("spark"), label, icon("chev", "chev")), h("div", { class: "think-body", dir: "auto" }, md(m.text)));
 }
 
 // A reply is shown in the language the person writes, once translated; the English is a click away.
@@ -479,7 +534,7 @@ function toolView(m) {
   const status = { running: "Running", waiting: "Needs your approval", done: "", error: "Failed", stopped: "Stopped", blocked: "Blocked" }[m.state];
   const blocked = m.state === "blocked";  // refused by the server's safety rules before it ran
   return h("details", { class: "tool" + (m.parent ? " child" : "") + (blocked ? " blocked" : "") },
-    h("summary", {}, h("span", { class: "dot " + (["running", "waiting", "blocked"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), status && h("span", { class: "st " + m.state }, status),
+    h("summary", {}, h("span", { class: "dot " + (["running", "waiting", "blocked", "error", "done"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), status && h("span", { class: "st " + m.state }, status),
       blocked && m.result && h("span", { class: "why" }, m.result)),
     h("div", { class: "body" }, ...inputView(m.tool, m.input), m.result && !blocked && h("pre", { class: "block" }, m.result)));
 }
@@ -538,11 +593,21 @@ function questionView(m) {
 let frame;
 const scheduleLive = () => { frame ??= requestAnimationFrame(() => { frame = null; keepBottom(drawLive); }); };
 function drawLive() {
-  const { text, thinking } = state.live, out = [];
+  const { text, thinking } = state.live, out = [], running = state.open?.status === "running";
   if (text) { const el = md(text); (el.lastElementChild || el).classList.add("live"); out.push(el); }
-  else if (state.open?.status === "running") out.push(h("div", { class: "working" }, h("span", { class: "dot running" }), state.choosing ? "Choosing a model…" : thinking ? "Thinking…" : "Working…"));
+  else if (running && state.thinking) out.push(thinkingView(thinking));
+  else if (running) out.push(h("div", { class: "working" }, h("span", { class: "dot running" }), state.choosing ? "Choosing a model…" : "Working…"));
   ui.live.replaceChildren(...out);
+  const body = ui.live.querySelector(".think-body");
+  if (body) { body.scrollTop = body.scrollHeight; body.classList.toggle("clipped", body.scrollHeight > body.clientHeight + 1); }  // the newest lines stay in view
 }
+// While Claude thinks: for how long, and its reasoning as it comes.
+function thinkingView(text) {
+  ui.thinkSecs = h("span", { class: "secs" }, `${Math.floor((Date.now() - state.thinking) / 1000)}s`);
+  return h("div", { class: "think thinking", role: "status" }, h("div", { class: "think-line" }, icon("spark"), h("span", { class: "shimmer" }, "Thinking"), ui.thinkSecs),
+    text.trim() && h("div", { class: "think-body", dir: "auto" }, md(text)));
+}
+setInterval(() => { if (state.thinking && ui.thinkSecs?.isConnected) ui.thinkSecs.textContent = `${Math.floor((Date.now() - state.thinking) / 1000)}s`; }, 1000);
 
 // ---- composer ----------------------------------------------------------------------------
 const footKey = () => state.open?.id || "new-" + state.section;
@@ -554,24 +619,24 @@ function drawFoot(rebuild) {
       oninput: () => { state.drafts[key] = ui.input.value; size(); drawCommands(); drawFoot(); }, onkeydown: onKey,
       onpaste: (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } } });
     ui.hint = h("span", { class: "hint" });
-    ui.stop = h("button", { class: "btn", onclick: () => post(`/sessions/${state.open.id}/stop`).catch((x) => fail(x)) }, "Stop");
-    ui.send = h("button", { class: "btn primary", onclick: send }, "Send");
+    ui.stop = h("button", { class: "btn stop", title: "Stop Claude", "aria-label": "Stop", onclick: () => post(`/sessions/${state.open.id}/stop`).catch((x) => fail(x)) }, icon("stop", "solid"));
+    ui.send = h("button", { class: "btn primary send", title: "Send", "aria-label": "Send", onclick: send }, icon("up"));
     const chooser = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { addFiles(chooser.files); chooser.value = ""; } });
-    ui.improve = h("button", { class: "btn quiet", title: (inChat() ? "Rewrite this message in clear English." : "Rewrite this as a clear English prompt.") + " Write in any language: replies come back in yours. You can check it before sending.", onclick: improve }, "Improve");
+    ui.improve = h("button", { class: "btn quiet", title: (inChat() ? "Rewrite this message in clear English." : "Rewrite this as a clear English prompt.") + " Write in any language: replies come back in yours. You can check it before sending.", "aria-label": "Improve", onclick: improve }, icon("spark"), h("span", { class: "wide" }, "Improve"));
     ui.undo = h("button", { class: "btn quiet", onclick: () => { setText(state.before[key]); delete state.before[key]; delete state.langs[key]; drawFoot(); } }, "Use my words");
-    ui.model = h("button", { class: "btn quiet", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleModels });
+    ui.model = h("button", { class: "btn quiet model-btn", title: "Model", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleModels });
     ui.models = h("div", { class: "cmds models", role: "menu", hidden: true });
     ui.cmds = h("div", { class: "cmds", role: "listbox", hidden: true });
     ui.files = h("div", { class: "files" });
     ui.setup = !state.open && !inChat() && setupRow();
     ui.foot.replaceChildren(...[ui.setup, h("div", { class: "box" }, ui.cmds, ui.models, ui.files, ui.input,
-      h("div", { class: "acts" }, h("button", { class: "btn quiet", title: "Add images or documents. You can also paste or drop them here.", onclick: () => chooser.click() }, "Attach"), chooser, ui.improve, ui.undo, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
+      h("div", { class: "acts" }, h("button", { class: "btn quiet icon", title: "Attach images or documents. You can also paste or drop them here.", "aria-label": "Attach files", onclick: () => chooser.click() }, icon("clip")), chooser, ui.improve, ui.undo, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
     size(); drawModel(); drawFiles();
     if (matchMedia("(min-width: 821px)").matches) ui.input.focus();
   }
   const text = ui.input.value.trim(), files = state.files[key] || [];
   const lang = key in state.before && state.langs[key];
-  if (!ui.hint.classList.contains("error")) ui.hint.textContent = ui.improving ? "Rewriting in English…" : busy ? "A message now waits in line" : lang && lang !== "English" ? `Replies will be shown in ${lang}` : "";
+  if (!ui.hint.classList.contains("error")) ui.hint.textContent = ui.improving ? "Rewriting in English…" : busy ? "What you send now waits its turn" : lang && lang !== "English" ? `Replies will be shown in ${lang}` : "";
   ui.stop.hidden = !busy;
   ui.improve.hidden = key in state.before;
   ui.undo.hidden = !(key in state.before) || !!ui.improving;
@@ -618,7 +683,7 @@ function addFiles(chosen) {
 function drawModel() {
   if (!ui.model) return;
   const s = state.open, value = s ? s.model : state.newModel;
-  ui.model.replaceChildren(h("span", { class: "wide" }, "Model: "), value === "auto" && s?.used_model ? `Auto (${modelName(s.used_model)})` : modelName(value));
+  ui.model.replaceChildren(value === "auto" && s?.used_model ? `Auto · ${modelName(s.used_model)}` : modelName(value), icon("chev"));
   if (!ui.models.hidden) drawModels();
 }
 
@@ -638,7 +703,21 @@ function drawModels() {
     h("button", { type: "button", class: "auto", role: "menuitemradio", "aria-checked": String(value === "auto"), onclick: () => setModel("auto") }, h("span", { class: "name" }, "Auto"), h("span", { class: "sub" }, "A light model picks the cheapest one that fits each message")),
     h("div", { class: "mrow mhead" }, h("span", {}, "Cheapest first"), h("span", {}, "In / out"), h("span", {}, "5-hour"), h("span", {}, "Weekly")),
     ...(now.length ? now.map(row) : [h("p", { class: "hint" }, "The list appears once Claude has answered.")]),
-    h("p", { class: "hint" }, "The newest Haiku, Sonnet and Opus. In / out is Claude’s API price per million tokens: your plan isn’t billed by it, but dearer models use your limits up faster. The percentages are how much of your own limits you used with each model."));
+    h("p", { class: "hint" }, "In / out is the API price per million tokens. Your plan isn’t billed by it, but dearer models use your limits up faster. 5-hour and Weekly are how much of your own limits you used with each model."),
+    ...helperRow());
+}
+
+// The light model that rewrites, picks models and translates. On OpenRouter it is billed to that key, not to your limits.
+function helperRow() {
+  const hp = state.helper;
+  if (!hp) return [];
+  const used = (state.limits?.models || {})[hp.id], router = hp.via === "openrouter";
+  const price = hp.price ? `${usd(hp.price[0])} / ${usd(hp.price[1])}` : "–";
+  const spent = router ? (used?.cost ? `$${used.cost.toFixed(used.cost < 0.01 ? 4 : 2)}` : "$0") : "In Haiku";
+  return [h("div", { class: "helper" }, h("div", { class: "mrow mhead" }, h("span", {}, "Helper"), h("span", {}, "In / out"), h("span", {}, "This week")),
+    h("div", { class: "mrow", title: used ? `${Math.round(used.tokens).toLocaleString()} tokens this week` : "" },
+      h("span", { class: "txt" }, h("span", { class: "name" }, hp.name), h("span", { class: "sub" }, router ? "On OpenRouter, billed to its key" : "Claude, counted in your limits")),
+      h("span", {}, price), h("span", {}, spent)))];
 }
 
 function toggleModels() {
@@ -688,64 +767,63 @@ function size() { ui.input.style.height = "auto"; ui.input.style.height = Math.m
 function fail(x) { ui.hint.className = "error"; ui.hint.textContent = x.message; setTimeout(() => { ui.hint.className = "hint"; drawFoot(); }, 8000); }
 
 function setupRow(cwd = "main") {
-  const folders = [...new Set(state.sessions.filter((s) => kindOf(s) === "code" && s.cwd).map((s) => s.cwd))];
-  const input = h("input", { id: "cwd", name: "cwd", value: cwd, list: "folders", spellcheck: false, autocapitalize: "none", title: `A name is created inside ${state.home}` });
-  return h("div", { class: "setup" }, h("label", { for: "cwd" }, "Project folder"),
-    h("div", { class: "pick" }, input, h("button", { class: "btn", type: "button", onclick: () => browse(input) }, "Browse…")),
+  const folders = [...new Set(state.sessions.filter((s) => kindOf(s) === "code" && s.cwd).map((s) => shortPath(s.cwd)))];
+  const input = h("input", { id: "cwd", name: "cwd", value: cwd, list: "folders", spellcheck: false, autocapitalize: "none", title: `A folder in your projects folder, ${state.home}. A new name is made when the session starts.` });
+  return h("div", { class: "setup" }, h("div", { class: "pick" }, icon("folder"), h("label", { for: "cwd" }, "Project"), input,
+    h("button", { class: "btn quiet", type: "button", onclick: () => browse(input) }, "Browse")),
     h("datalist", { id: "folders" }, folders.map((f) => h("option", { value: f }))));
 }
 const readSetup = (el) => ({ cwd: el.querySelector("[name=cwd]").value });
 
-// Pick a folder on the server. Members see their own projects only; the app's data and sign-ins are never listed.
-const folderIcon = () => h("span", { class: "ficon", "aria-hidden": "true" });
+// Pick a folder inside the person's own projects folder, or make a new one there.
 async function browse(input) {
   let at = null;
   const join = (a, b) => a.replace(/\/+$/, "") + "/" + b;
-  const typed = input.value.trim(), start = !typed ? "" : typed.startsWith("/") || typed.startsWith("~") ? typed : join(state.home, typed);
+  const typed = input.value.trim(), start = !typed ? "" : typed.startsWith("/") ? typed : join(state.home, typed);
   const crumbs = h("nav", { class: "crumbs", "aria-label": "Folder" });
   const list = h("div", { class: "folders" });
   const problem = h("p", { class: "hint" });
   const err = h("p", { class: "error", role: "alert" });
-  const name = h("input", { placeholder: "New folder inside this one (optional)", "aria-label": "New folder name", spellcheck: false, autocapitalize: "none",
-    oninput: () => sync(), onkeydown: (e) => { if (e.key === "Enter" && !use.disabled) use.click(); } });
-  const use = h("button", { class: "btn primary", onclick: () => {
-    const path = name.value.trim() ? join(at.path, name.value.trim()) : at.path;
-    input.value = path.startsWith(at.home + "/") ? path.slice(at.home.length + 1) : path;
-    d.close();
-  } }, "Use this folder");
-  const badName = (n) => (/[\/\\]/.test(n) || n === "." || n === ".." ? "A folder name can’t contain / or be . or .." : "");
-  function sync() {
-    const n = name.value.trim(), bad = n && badName(n);
-    err.textContent = bad || "";
-    use.textContent = n ? "Use new folder" : "Use this folder";
-    use.disabled = !at || !!bad || (!n && !!at.problem);
+  const name = h("input", { placeholder: "Name of the new folder", "aria-label": "Name of the new folder", spellcheck: false, autocapitalize: "none", maxlength: 80,
+    onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); create(); } else if (e.key === "Escape") { e.preventDefault(); adding(false); } } });
+  const making = h("div", { class: "newfolder", hidden: true }, icon("newFolder"), name,
+    h("button", { class: "btn primary", type: "button", onclick: () => create() }, "Create"), h("button", { class: "btn quiet", type: "button", onclick: () => adding(false) }, "Cancel"));
+  const add = h("button", { class: "btn quiet", type: "button", onclick: () => adding(true) }, icon("newFolder"), "New folder");
+  const use = h("button", { class: "btn primary", onclick: () => { input.value = shortPath(at.path) === "Your projects" ? at.path : shortPath(at.path); d.close(); } }, "Use this folder");
+  function adding(on) {
+    making.hidden = !on; add.hidden = on; err.textContent = "";
+    if (on) { name.value = ""; name.focus(); } else add.focus();
+  }
+  async function create() {
+    const n = name.value.trim();
+    if (!n) return name.focus();
+    try { const r = await post("/folders", { path: at.path, name: n }); making.hidden = true; add.hidden = false; await go(r.path); use.focus(); }
+    catch (x) { err.textContent = x.message; name.focus(); }
   }
   async function go(path) {
-    try { at = await get("/folders?path=" + encodeURIComponent(path)); name.value = ""; err.textContent = ""; }
+    try { at = await get("/folders?path=" + encodeURIComponent(path)); err.textContent = ""; }
     catch (x) {
       if (!at && path) return go("");  // where it pointed isn't there (yet): start in the projects folder
       err.textContent = x.message;
       if (!at) return;
     }
-    const inHome = at.path === at.home || at.path.startsWith(at.home + "/");
-    const root = inHome ? at.home : "/", rest = at.path.slice(root.length).split("/").filter(Boolean);
-    const steps = [[inHome ? "Your projects" : "/", root], ...rest.map((n, i) => [n, join(root, rest.slice(0, i + 1).join("/"))])];
+    const rest = at.path === at.home ? [] : at.path.slice(at.home.length + 1).split("/").filter(Boolean);
+    const steps = [["Your projects", at.home], ...rest.map((n, i) => [n, join(at.home, rest.slice(0, i + 1).join("/"))])];
     crumbs.replaceChildren(...steps.flatMap(([label, p], i) => [i > 0 && h("span", { class: "sep", "aria-hidden": "true" }, "›"),
       i === steps.length - 1 ? h("b", { "aria-current": "location" }, label) : h("button", { type: "button", class: "btn quiet", onclick: () => go(p) }, label)]).filter(Boolean));
-    list.replaceChildren(...(!inHome ? [h("button", { type: "button", class: "folder up", onclick: () => go(at.home) }, h("span", { class: "uparrow", "aria-hidden": "true" }, "⌂"), "Back to your projects")] : []),
-      ...(at.up ? [h("button", { type: "button", class: "folder up", onclick: () => go(at.up) }, h("span", { class: "uparrow", "aria-hidden": "true" }, "↑"), "Up one folder")] : []),
-      ...at.folders.map((f) => h("button", { type: "button", class: "folder", onclick: () => go(join(at.path, f)) }, folderIcon(), f)),
-      ...(!at.folders.length ? [h("p", { class: "hint" }, "No folders inside this one.")] : []),
+    list.replaceChildren(...(at.up ? [h("button", { type: "button", class: "folder up", onclick: () => go(at.up) }, icon("back"), "Back")] : []),
+      ...at.folders.map((f) => h("button", { type: "button", class: "folder", onclick: () => go(join(at.path, f)) }, icon("folder"), f)),
+      ...(!at.folders.length ? [h("p", { class: "hint" }, "No folders in here yet. Use this one, or make a new folder.")] : []),
       ...(at.more ? [h("p", { class: "hint" }, "Only the first 500 folders are listed.")] : []));
     problem.textContent = at.problem || "";
     problem.className = at.problem ? "error" : "hint";
     list.scrollTop = 0;
-    sync();
+    use.disabled = !!at.problem;
   }
   const d = dialog(h("h2", {}, "Choose a project folder"),
-    h("p", { class: "hint" }, "Claude Code works in the folder you pick. Open a folder to go inside it, or name a new one; it is created when the session starts."),
-    crumbs, list, problem, name, err,
-    h("div", { class: "acts" }, h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), use));
+    h("p", { class: "hint" }, "Claude Code works in the folder you pick. Open a folder to go inside it."),
+    crumbs, making, list, problem, err,
+    h("div", { class: "acts" }, add, h("span", { class: "grow" }), h("button", { class: "btn", onclick: () => d.close() }, "Cancel"), use));
   use.disabled = true;
   await go(start);
   list.querySelector("button")?.focus();
@@ -809,47 +887,22 @@ function dialog(...kids) {
 async function openSettings() {
   const s = await get("/settings");
   const note = h("span", { class: "hint grow", role: "status" });
-  const val = (name) => d.querySelector(`[name=${name}]`).value;
-  const field = (label, name, props = {}) => h("label", { class: "field" }, label, h("input", { name, value: s[name] || "", ...props }));
-  const choose = (label, name, options) => h("label", { class: "field" }, label, h("select", { name, onchange: sync }, Object.entries(s[name] in options ? options : { ...options, [s[name]]: s[name] }).map(([v, t]) => h("option", { value: v, selected: v === s[name] }, t))));
-  const claude = Object.fromEntries(catalog().map((m) => [m.value, m.name + (m.price ? ` (${usd(m.price[0])} / ${usd(m.price[1])})` : "")]));
-  const viaClaude = h("div", { class: "stack" }, choose("Helper model, cheapest first", "helper_claude_model", claude), h("p", { class: "hint" }, "Its use counts toward your limits."));
-  const list = h("div", { class: "models", role: "menu", "aria-label": "Cheapest models" });
-  const viaRouter = h("div", { class: "stack" },
-    field("Endpoint", "openrouter_endpoint", { type: "url" }),
-    h("div", { class: "two" }, field("API key", "openrouter_key", { type: "password", autocomplete: "off", placeholder: s.openrouter_key_hint ? `Saved (${s.openrouter_key_hint})` : "sk-or-…" }), field("Model", "openrouter_model", { oninput: () => mark() })),
-    list, h("p", { class: "hint" }, "Any OpenAI-compatible endpoint works. Its use is billed to that key, not to your Claude limits."));
-  const mark = () => list.querySelectorAll("button").forEach((b) => (b.ariaChecked = String(b.dataset.id === val("openrouter_model"))));
-  let loaded;
-  async function loadModels() {
-    if (loaded === s.openrouter_endpoint) return;
-    loaded = s.openrouter_endpoint;
-    list.replaceChildren(h("p", { class: "hint" }, "Loading the cheapest models…"));
+  const claude = Object.fromEntries([["auto", "Auto: picked for each message"], ...catalog().map((m) => [m.value, m.name])]);
+  async function save(e) {
+    note.className = "hint grow"; note.textContent = "";
     try {
-      const used = state.limits?.models || {};
-      list.replaceChildren(h("div", { class: "mrow mhead two-cells" }, h("span", {}, "Cheapest first"), h("span", {}, "In / out"), h("span", {}, "You, this week")), ...(await get("/settings/helper-models")).map((m) => {
-        const b = modelRow({ ...m, cells: (u) => [h("span", {}, u ? (u.cost ? "$" + u.cost.toFixed(4) : `${u.tokens.toLocaleString()} tokens`) : "–")] }, used[m.id], false, () => { d.querySelector("[name=openrouter_model]").value = m.id; mark(); });
-        b.classList.add("two-cells"); b.dataset.id = m.id; return b;
-      }));
-      mark();
-    } catch (x) { list.replaceChildren(h("p", { class: "hint" }, x.message)); }
+      Object.assign(s, await api("PUT", "/settings", { [e.target.name]: e.target.value }).then((r) => r.json()));
+      state.codeModel = s.code_model; state.chatModel = s.chat_model;
+      if (!state.open) { state.newModel = defaultModel(state.section); drawModel(); }
+      note.textContent = "Saved.";
+    } catch (x) { note.className = "error grow"; note.textContent = x.message; e.target.value = s[e.target.name]; }
   }
-  function sync() { const r = val("helper_provider") === "openrouter"; viaRouter.hidden = !r; viaClaude.hidden = r; if (r) loadModels(); }
-  async function save() {
-    const body = Object.fromEntries(["helper_provider", "helper_claude_model", "openrouter_endpoint", "openrouter_model", "code_model", "chat_model"].map((k) => [k, val(k)]));
-    if (val("openrouter_key")) body.openrouter_key = val("openrouter_key");
-    Object.assign(s, await api("PUT", "/settings", body).then((r) => r.json()));
-    state.codeModel = body.code_model; state.chatModel = body.chat_model; if (!state.open) state.newModel = defaultModel(state.section); drawModel(); sync();
-  }
-  const act = (fn) => async (e) => { const b = e.target; b.disabled = true; note.className = "hint grow"; note.textContent = ""; try { note.textContent = (await fn()) || ""; } catch (x) { note.className = "error grow"; note.textContent = x.message; } b.disabled = false; };
+  const choose = (label, name) => h("label", { class: "field" }, label, h("select", { name, onchange: save },
+    Object.entries(s[name] in claude ? claude : { ...claude, [s[name]]: s[name] }).map(([v, t]) => h("option", { value: v, selected: v === s[name] }, t))));
   const d = dialog(h("h2", {}, "Settings"),
-    h("section", {}, h("h3", {}, "Models"), h("div", { class: "two" }, choose("For new chats", "chat_model", { auto: "Auto", ...claude }), choose("For new coding sessions", "code_model", { auto: "Auto", ...claude }))),
-    h("section", {}, h("h3", {}, "Helper"), h("p", { class: "hint" }, "A light model that picks the model in Auto and rewrites your text when you press Improve."),
-      choose("Provider", "helper_provider", { claude: "Claude", openrouter: "OpenRouter or compatible" }), viaClaude, viaRouter),
-    h("section", {}, h("h3", {}, "Accounts"), h("p", { class: "hint" }, "Names, SSH keys and limits are set on the server, in ", h("code", {}, s.accounts_file), "."),
-      s.accounts_error && h("p", { class: "error" }, `The file has a problem, so its last good version is in use. ${s.accounts_error}`)),
-    h("div", { class: "acts" }, note, h("button", { class: "btn", onclick: act(async () => { await save(); note.textContent = "Asking the helper…"; return `It answered: “${(await post("/settings/test")).reply}”`; }) }, "Save and test helper"), h("button", { class: "btn", onclick: () => d.close() }, "Close"), h("button", { class: "btn primary", onclick: act(async () => { await save(); return "Saved."; }) }, "Save")));
-  sync();
+    h("section", {}, h("h3", {}, "Default model"), h("p", { class: "hint" }, "New chats and coding sessions start on these. Each one can switch at any time."),
+      h("div", { class: "two" }, choose("Chats", "chat_model"), choose("Coding sessions", "code_model"))),
+    h("div", { class: "acts" }, note, h("button", { class: "btn primary", onclick: () => d.close() }, "Done")));
 }
 
 applyTheme();
