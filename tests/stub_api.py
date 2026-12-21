@@ -2,6 +2,7 @@
 tested without an account. It follows a script chosen by words in the prompt."""
 import asyncio
 import json
+import re
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -27,6 +28,11 @@ so the answer fits it. Then I'll keep the reply brief and point to the one file 
 DRAFT = "Create `hello.py` in this project. It should print a greeting for the name given as the first argument, and default to \"world\" when there is none. Run it once to confirm it works."
 
 
+def pretend(text):
+    """A stand-in translation: every word of three letters or more spelled backwards."""
+    return re.sub(r"[^\W\d_]{3,}", lambda m: m[0][::-1], text)
+
+
 def blocks_for(body):
     system = json.dumps(body.get("system", ""))
     if "Language: <the language the person wrote in" in system:  # the rewriter
@@ -35,7 +41,9 @@ def blocks_for(body):
     if "You translate a reply" in system:
         language = system.split("You translate a reply from an AI assistant into ")[1].split(",")[0]
         text = json.loads(json.dumps(body["messages"]).split("<reply>\\n")[-1].split("\\n</reply>")[0].join('""'))
-        return [("text", f"(in {language}) {text}")]
+        if "ECHO" in text:  # a model that sends the reply back as it was
+            return [("text", text)]
+        return [("text", f"(in {language}) {pretend(text)}")]
     if "You pick the model" in system:
         task = json.dumps(body["messages"]).split("<task>")[1]
         if "GARBLED" in task:

@@ -15,6 +15,8 @@ import pytest
 import websockets
 from PIL import Image
 
+from tests.stub_api import pretend
+
 ROOT = Path(__file__).parent.parent
 PORT = 8951
 URL = f"http://127.0.0.1:{PORT}"
@@ -359,7 +361,7 @@ def test_translation(home, owner):
     r = wait(owner, sid, lambda r: idle()(r) and all("translated" in m for m in of(r, "text")))
     assert r["session"]["lang"] == "Persian" and of(r, "user")[0]["original"] == "یک اسکریپت سلام بساز"
     reply = of(r, "text")[-1]
-    assert reply["text"].startswith("I can see") and reply["translated"] == "(in Persian) " + reply["text"] and reply["lang"] == "Persian"
+    assert reply["text"].startswith("I can see") and reply["translated"] == "(in Persian) " + pretend(reply["text"]) and reply["lang"] == "Persian"
     assert of(r, "turn")[0]["used"]["five_hour"] > 0  # the translation counts as part of the turn
     # Stopping the translation: later replies stay as Claude wrote them.
     owner.patch(f"/sessions/{sid}", json={"lang": "English"})
