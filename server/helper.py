@@ -282,13 +282,30 @@ def foreign_script(text):
     return len(letters) >= 20 and latin < len(letters) / 2
 
 
+def words(text):
+    """A text's words of three letters or more, outside code and links."""
+    return re.findall(r"[^\W\d_]{3,}", re.sub(r"```.*?```|`[^`\n]*`|https?://\S+", " ", text, flags=re.S).lower())
+
+
+def untranslated(source, out):
+    """True when a "translation" is mostly the source's own words: the model sent the reply back as it was."""
+    known, said = set(words(source)), words(out)
+    return len(said) >= 3 and sum(w in known for w in said) > 0.7 * len(said)
+
+
 async def translate(text, language, user_id, session_id, turn):
     """The whole reply in that language, measured as part of the turn it belongs to."""
-    out = "".join([part async for part in ask(TRANSLATE.format(lang=language), f"<reply>\n{text}\n</reply>", user_id, session_id, turn)])
-    out = re.sub(r"^\s*<reply>\s*|\s*</reply>\s*$", "", out).strip()
-    if not out:
-        raise HelperError("The helper sent back nothing.")
-    return out
+    # The instruction next to the reply, not only in the system prompt: light models then translate far more reliably.
+    request = f"Translate this reply into {language}.\n\n<reply>\n{text}\n</reply>\n\nWrite only the {language} translation."
+    for _ in range(2):  # now and then the reply comes back as it was; asking once more usually does it
+        out = "".join([part async for part in ask(TRANSLATE.format(lang=language), request, user_id, session_id, turn)])
+        out = re.sub(r"^\s*<reply>\s*|\s*</reply>\s*$", "", out).strip()
+        if not out:
+            raise HelperError("The helper sent back nothing.")
+        if not untranslated(text, out):
+            return out
+        log.warning("a reply came back untranslated from the helper, instead of in %s", language)
+    raise HelperError(f"The helper sent the reply back in English instead of {language}.")
 
 
 def read_choice(said, known):
