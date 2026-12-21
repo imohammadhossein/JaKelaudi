@@ -20,6 +20,10 @@ Run it with:
 ```bash
 python3 hello.py
 ```"""
+THOUGHT = """**Weighing the request**
+
+The person wants a short, clear answer. I'll check what the project already has before suggesting anything, \
+so the answer fits it. Then I'll keep the reply brief and point to the one file that matters."""
 DRAFT = "Create `hello.py` in this project. It should print a greeting for the name given as the first argument, and default to \"world\" when there is none. Run it once to confirm it works."
 
 
@@ -65,6 +69,8 @@ def blocks_for(body):
         return [("tool", *steps[results])] if results < len(steps) else [("text", "Everything I tried was refused.")]
     if "SLOW" in prompt:
         return [("slow", "word " * 400)]
+    if "THINK" in prompt:  # reasons first, in a summary that streams, then answers
+        return [("thinking", THOUGHT), ("text", "Here is the answer, after thinking it through.")]
     if "REMEMBER" in prompt:
         return [("text", f"I can see {sum(m['role'] == 'user' for m in messages)} user messages.")]
     code = 'import sys\n\nname = sys.argv[1] if len(sys.argv) > 1 else "world"\nprint(f"Hello, {name}!")\n'
@@ -92,7 +98,7 @@ async def messages(request: Request):
     usage = {"input_tokens": 1200, "output_tokens": 150, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
     head = {"id": f"msg_{n}", "type": "message", "role": "assistant", "model": body["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
     if not body.get("stream"):
-        return JSONResponse({**head, "content": [{"type": "text", "text": b[1]} for b in blocks if b[0] != "tool"], "stop_reason": "end_turn"})
+        return JSONResponse({**head, "content": [{"type": "text", "text": b[1]} for b in blocks if b[0] not in ("tool", "thinking")], "stop_reason": "end_turn"})
 
     async def stream():
         def ev(kind, **data):
@@ -103,6 +109,12 @@ async def messages(request: Request):
                 yield ev("content_block_start", index=i, content_block={"type": "tool_use", "id": f"toolu_{n}_{i}", "name": b[1], "input": {}})
                 data = cwd.split("/workspaces/")[0] + "/data"
                 yield ev("content_block_delta", index=i, delta={"type": "input_json_delta", "partial_json": json.dumps(b[2]).replace("$CWD", cwd).replace("$DATA", data)})
+            elif b[0] == "thinking":
+                yield ev("content_block_start", index=i, content_block={"type": "thinking", "thinking": "", "signature": ""})
+                for j in range(0, len(b[1]), 6):
+                    yield ev("content_block_delta", index=i, delta={"type": "thinking_delta", "thinking": b[1][j:j + 6]})
+                    await asyncio.sleep(0.06)
+                yield ev("content_block_delta", index=i, delta={"type": "signature_delta", "signature": "stub-signature"})
             else:
                 yield ev("content_block_start", index=i, content_block={"type": "text", "text": ""})
                 for j in range(0, len(b[1]), 12):
@@ -114,6 +126,12 @@ async def messages(request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
+@app.get("/calls")
+async def what_was_asked():
+    """For tests: the model and the thinking settings of recent requests."""
+    return [{"model": c.get("model"), "thinking": c.get("thinking"), "tools": bool(c.get("tools"))} for c in calls[-200:]]
+
+
 @app.post("/v1/messages/count_tokens")
 async def count():
     return {"input_tokens": 1200}
@@ -123,12 +141,16 @@ async def count():
 async def router(request: Request):
     if request.headers.get("authorization") != "Bearer sk-or-test":
         return JSONResponse({"error": {"message": "No auth credentials found", "code": 401}}, 401)
+    body = await request.json()
+    calls.append(body)
+    system = "".join(m["content"] for m in body["messages"] if m["role"] == "system")
+    said = "".join(b[1] for b in blocks_for({"system": system, "messages": [m for m in body["messages"] if m["role"] != "system"]}) if b[0] != "tool")
 
     async def stream():
         yield ": OPENROUTER PROCESSING\n\n"
-        for part in ("Hello ", "from the ", "router."):
-            yield "data: " + json.dumps({"choices": [{"delta": {"content": part}}]}) + "\n\n"
-        yield "data: " + json.dumps({"model": "tiny/model", "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.0012}}) + "\n\n"
+        for j in range(0, len(said), 10):
+            yield "data: " + json.dumps({"choices": [{"delta": {"content": said[j:j + 10]}}]}) + "\n\n"
+        yield "data: " + json.dumps({"model": "tiny/model-2026", "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.0012}}) + "\n\n"
         yield "data: [DONE]\n\n"
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -137,6 +159,6 @@ async def router(request: Request):
 async def router_models():
     def m(id_, p, c, **kw):
         return {"id": id_, "name": id_.upper(), "context_length": 131072, "pricing": {"prompt": p, "completion": c}, "architecture": {"output_modalities": ["text"]}, **kw}
-    return {"data": [m("dear/model", "0.00001", "0.00005"), m("tiny/model", "0.00000002", "0.00000003"), m("gift/model:free", "0", "0"), m("mid/model", "0.000001", "0.000002"),
+    return {"data": [m("dear/model", "0.00001", "0.00005"), m("tiny/model", "0.00000002", "0.00000003", name="Tiny Labs: Tiny Model"), m("gift/model:free", "0", "0"), m("mid/model", "0.000001", "0.000002"),
                      m("late/model:batch", "0.00000001", "0.00000001"), m("router/any", "-1", "-1"), m("small/context", "0.00000001", "0.00000001", context_length=8192),
                      m("sings/model", "0", "0", architecture={"output_modalities": ["text", "audio"]}), {"id": "broken/model"}]}

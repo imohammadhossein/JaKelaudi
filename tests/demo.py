@@ -1,6 +1,7 @@
 """Runs the app against the stub API with made-up limits. For tests and demos only.
 
 Usage: python -m tests.demo PORT DIRECTORY      (DIRECTORY/users.json defines the accounts)
+With DIRECTORY/openrouter.key holding "sk-or-test", the helper runs on the stand-in's OpenRouter side.
 Real: the app, the `claude` program, its tools and approvals. Made up: the model's answers and the limits.
 """
 import json
@@ -13,7 +14,9 @@ from pathlib import Path
 port, home = int(sys.argv[1]), Path(sys.argv[2])
 os.environ.update(
     JAK_DATA=str(home / "data"), JAK_WORKSPACES=str(home / "workspaces"), JAK_USERS=str(home / "users.json"), CLAUDE_CONFIG_DIR=str(home / "claude"),
-    ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port + 1}", ANTHROPIC_API_KEY="stub-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+    ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port + 1}", ANTHROPIC_API_KEY="stub-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+    # The helper uses the stand-in's OpenAI-compatible side once DIRECTORY/openrouter.key holds "sk-or-test".
+    JAK_HELPER_URL=f"http://127.0.0.1:{port + 1}/router", JAK_HELPER_MODEL="tiny/model")
 
 import uvicorn  # noqa: E402
 

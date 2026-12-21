@@ -89,6 +89,9 @@ class Accounts:
                 # Coding sessions run as the same Linux user as the app, so put back anything that was
                 # changed in the database behind the file's back.
                 if self.error or self.matches():
+                    if self.error and self.changed:
+                        self.error = None
+                        await self.changed(set(), set())
                     self.error = None
                     return
                 log.warning("accounts in the database differ from the file; applying the file again")
@@ -99,7 +102,9 @@ class Accounts:
             error = f"{USERS_FILE}: {e.strerror if isinstance(e, OSError) else e}"
             if error != self.error:
                 log.error("accounts file not applied: %s", error)
-            self.error = error
+                self.error = error
+                if self.changed:
+                    await self.changed(set(), set())  # the owner sees what is wrong
             return
         self.stamp, self.error, self.people = stamp, None, people
         removed, signed_out = self.apply(people)

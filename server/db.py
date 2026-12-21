@@ -54,6 +54,8 @@ for _table, _column, _type in (("users", "display", "TEXT NOT NULL DEFAULT ''"),
                                ("sessions", "lang", "TEXT NOT NULL DEFAULT ''")):
     if _column not in {r["name"] for r in con.execute(f"PRAGMA table_info({_table})")}:
         con.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_type}")
+# The helper is set on the server now (config.py), not in Settings.
+con.execute("DELETE FROM settings WHERE key IN ('helper_provider', 'helper_claude_model', 'openrouter_endpoint', 'openrouter_key', 'openrouter_model')")
 
 
 def one(sql, *args):
@@ -70,11 +72,6 @@ def run(sql, *args):
 
 
 DEFAULTS = {
-    "helper_provider": "claude",  # "claude" or "openrouter"
-    "helper_claude_model": "haiku",
-    "openrouter_endpoint": "https://openrouter.ai/api/v1",
-    "openrouter_key": "",
-    "openrouter_model": "openrouter/auto",
     "code_model": "auto",  # for new coding sessions: "auto" or a model
     "chat_model": "auto",  # for new chats
 }

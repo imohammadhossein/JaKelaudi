@@ -1,4 +1,5 @@
 """The light helper model. It does two small jobs: improve a prompt, and pick the model for a task."""
+import asyncio
 import json
 import logging
 import re
@@ -10,7 +11,7 @@ import httpx
 from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, StreamEvent
 
 from . import db, models
-from .config import CLAUDE_BIN, DATA
+from .config import CLAUDE_BIN, DATA, HELPER_KEY_FILE, HELPER_MODEL, HELPER_URL
 from .meter import meter
 
 log = logging.getLogger("jak.helper")
@@ -113,6 +114,9 @@ of at most 10 words about the message, then the listed value, like this:
 explaining a concept in depth | sonnet"""
 
 
+FALLBACK = "haiku"  # without an OpenRouter key; counted toward the Claude limits
+
+
 class HelperError(Exception):
     pass
 
@@ -120,7 +124,7 @@ class HelperError(Exception):
 async def _claude(system, prompt, user_id, session_id, turn):
     options = ClaudeAgentOptions(
         cli_path=CLAUDE_BIN, cwd=DATA, system_prompt=system, tools=[], setting_sources=[], strict_mcp_config=True,
-        model=db.setting("helper_claude_model"), effort="low", include_partial_messages=True,
+        model=FALLBACK, effort="low", include_partial_messages=True,
         verbatim_prompts=True, extra_args={"no-session-persistence": None})
     streamed = False
     async with ClaudeSDKClient(options) as client:
@@ -141,52 +145,66 @@ async def _claude(system, prompt, user_id, session_id, turn):
                     yield m.result
 
 
-async def _openrouter(system, prompt, user_id, session_id, turn):
-    """Any OpenAI-compatible endpoint; OpenRouter by default. Does not use the Claude limits."""
-    key, model = db.setting("openrouter_key"), db.setting("openrouter_model")
-    if not key:
-        raise HelperError("No OpenRouter API key is set. Add one in Settings, or use Claude as the helper.")
-    url = db.setting("openrouter_endpoint").rstrip("/") + "/chat/completions"
-    body = {"model": model, "stream": True, "stream_options": {"include_usage": True}, "usage": {"include": True},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+def key():
+    """The OpenRouter key, or "" when none is saved (deploy/helper-key.sh saves it)."""
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as http:
-            async with http.stream("POST", url, json=body, headers={"Authorization": f"Bearer {key}"}) as r:
-                if r.status_code != 200:
-                    raw = (await r.aread()).decode(errors="replace")
-                    try:
-                        detail = json.loads(raw)["error"]["message"]
-                    except (ValueError, KeyError, TypeError):
-                        detail = raw[:300]
-                    raise HelperError(f"The helper model's endpoint answered {r.status_code}: {detail}")
-                async for line in r.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue  # OpenRouter sends comment lines as keep-alives
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        return
-                    chunk = json.loads(data)
-                    if chunk.get("error"):
-                        raise HelperError(chunk["error"].get("message", "The helper model failed."))
-                    if u := chunk.get("usage"):
-                        models.add(user_id, session_id, turn, chunk.get("model") or model, "openrouter",
-                                   input=u.get("prompt_tokens") or 0, output=u.get("completion_tokens") or 0, cost=u.get("cost") or 0)
-                    for choice in chunk.get("choices") or []:
-                        if text := (choice.get("delta") or {}).get("content"):
-                            yield text
-    except httpx.HTTPError as e:
-        raise HelperError(f"Could not reach the helper model: {e or type(e).__name__}") from e
-    except ValueError as e:
-        raise HelperError("The helper endpoint sent a reply this app can't read. Check its address.") from e
+        return HELPER_KEY_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+async def _openrouter(system, prompt, user_id, session_id, turn):
+    """OpenRouter, billed to its key: it doesn't use the Claude limits."""
+    secret = key()
+    if not secret:
+        raise HelperError("The helper's OpenRouter key is missing.")
+    body = {"model": HELPER_MODEL, "stream": True, "stream_options": {"include_usage": True}, "usage": {"include": True},
+            "reasoning": {"enabled": False},  # small, clear jobs: thinking first would only make them slower
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    for quiet in (True, False):  # a model that must reason is asked again without that setting
+        if not quiet:
+            body.pop("reasoning")
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as http:
+                async with http.stream("POST", HELPER_URL + "/chat/completions", json=body, headers={"Authorization": f"Bearer {secret}"}) as r:
+                    if r.status_code != 200:
+                        raw = (await r.aread()).decode(errors="replace")
+                        try:
+                            detail = json.loads(raw)["error"]["message"]
+                        except (ValueError, KeyError, TypeError):
+                            detail = raw[:300]
+                        if quiet and r.status_code == 400 and "reason" in detail.lower():
+                            continue
+                        raise HelperError(f"OpenRouter answered {r.status_code}: {detail}")
+                    async for line in r.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue  # OpenRouter sends comment lines as keep-alives
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            return
+                        chunk = json.loads(data)
+                        if chunk.get("error"):
+                            raise HelperError(chunk["error"].get("message", "The helper model failed."))
+                        if u := chunk.get("usage"):
+                            models.add(user_id, session_id, turn, HELPER_MODEL, "openrouter",
+                                       input=u.get("prompt_tokens") or 0, output=u.get("completion_tokens") or 0, cost=u.get("cost") or 0)
+                        for choice in chunk.get("choices") or []:
+                            if text := (choice.get("delta") or {}).get("content"):
+                                yield text
+                    return
+        except httpx.HTTPError as e:
+            raise HelperError(f"Could not reach OpenRouter: {e or type(e).__name__}") from e
+        except ValueError as e:
+            raise HelperError("OpenRouter sent a reply this app can't read.") from e
 
 
 def ask(system, prompt, user_id, session_id, turn):
-    return (_openrouter if db.setting("helper_provider") == "openrouter" else _claude)(system, prompt, user_id, session_id, turn)
+    return (_openrouter if key() else _claude)(system, prompt, user_id, session_id, turn)
 
 
 async def standalone(system, prompt, user, session_id=None):
     """Use outside a coding turn: checked against the account's limit and measured on its own."""
-    if db.setting("helper_provider") == "openrouter":
+    if key():
         async for part in _openrouter(system, prompt, user["id"], session_id, uuid.uuid4().hex):
             yield part
         meter.broadcast()
@@ -321,37 +339,37 @@ async def choose(text, files, current, user_id, session_id, turn, kind="code"):
     return {"model": fallback, "why": f"automatic choice failed: {reason}"[:200]}
 
 
-# ---- models to choose the helper from ----------------------------------------------------
+# ---- what the helper is --------------------------------------------------------------------
 
-_cache = {}
+_about = {"at": 0}  # the helper's name and price on OpenRouter, from its public list
+_reading = None
 
 
-async def router_models():
-    """Text models of the endpoint, cheapest first, with prices per million tokens."""
-    url = db.setting("openrouter_endpoint").rstrip("/") + "/models"
-    if url in _cache and time.time() - _cache[url][0] < 3600:
-        return _cache[url][1]
+async def _read_about():
     try:
-        async with httpx.AsyncClient(timeout=20) as http:
-            r = await http.get(url)
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.get(HELPER_URL + "/models")
             r.raise_for_status()
-            data = r.json()["data"]
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-        raise HelperError("The list of models could not be loaded from this endpoint.") from e
-    out = []
-    for m in data:
-        price, made = m.get("pricing") or {}, (m.get("architecture") or {}).get("output_modalities") or ["text"]
-        try:
-            cost = float(price.get("prompt", "nan")) * 1e6, float(price.get("completion", "nan")) * 1e6
-            extra = float(price.get("request") or 0)
-        except (TypeError, ValueError):
-            continue
-        # Batch variants answer hours later; a negative price means "depends on the model it picks".
-        if made != ["text"] or m["id"].endswith(":batch") or m["id"].startswith("~") or extra or (m.get("context_length") or 0) < 32_000 or not min(cost) >= 0:
-            continue
-        out.append({"id": m["id"], "name": m.get("name") or m["id"], "price": [round(c, 3) for c in cost], "free": max(cost) == 0})
-    # A rewrite or a choice reads several times more than it writes.
-    out.sort(key=lambda m: (m["free"], 3 * m["price"][0] + m["price"][1]))
-    free, paid = [m for m in out if m["free"]][:15], [m for m in out if not m["free"]][:40]
-    _cache[url] = (time.time(), paid + free)
-    return paid + free
+            found = next((m for m in r.json()["data"] if m.get("id") == HELPER_MODEL), None)
+        price = found and found.get("pricing") or {}
+        _about.update(at=time.time(), name=found and found.get("name"),
+                      price=[round(float(price[k]) * 1e6, 3) for k in ("prompt", "completion")] if price else None)
+    except Exception as e:  # noqa: BLE001 - only the price shown in the model list depends on it
+        log.info("the helper's price could not be read: %r", e)
+        _about.update(at=time.time() - 86400 + 600, name=_about.get("name"), price=_about.get("price"))  # keep what was known; again in ten minutes
+
+
+async def about():
+    """The helper's model, its name and price, for the model list. OpenRouter's list is read at most once a day, in the
+    background, so a slow answer never holds up the page."""
+    global _reading
+    if not key():
+        m = models.find(FALLBACK)
+        return {"via": "claude", "id": m["id"] if m else FALLBACK, "name": m["name"] if m else "Claude Haiku", "price": m and m.get("price")}
+    if time.time() - _about["at"] > 86400 and not (_reading and not _reading.done()):
+        _reading = asyncio.create_task(_read_about())
+    if "name" not in _about and _reading:
+        await asyncio.wait({_reading}, timeout=3)  # the first time, the price is worth a short wait, but only once
+        _about.setdefault("name", None)
+    name = (_about.get("name") or HELPER_MODEL).split(": ", 1)[-1]  # "Anthropic: Claude Haiku 5.5" is shown as "Claude Haiku 5.5"
+    return {"via": "openrouter", "id": HELPER_MODEL, "name": name, "price": _about.get("price")}

@@ -149,54 +149,20 @@ def logout(request: Request, response: Response):
 
 # ---- settings and limits -----------------------------------------------------------------
 
-EDITABLE = ("helper_provider", "helper_claude_model", "openrouter_endpoint", "openrouter_key", "openrouter_model", "code_model", "chat_model")
+EDITABLE = ("code_model", "chat_model")
 
 
 @app.get("/api/settings")
 def get_settings(_=Depends(owner)):
-    out = {k: db.setting(k) for k in EDITABLE}
-    key = out.pop("openrouter_key")
-    out["openrouter_key_hint"] = f"…{key[-4:]}" if key else ""
-    out["accounts_file"], out["accounts_error"] = str(USERS_FILE), accounts.error
-    return out
+    return {k: db.setting(k) for k in EDITABLE}
 
 
 @app.put("/api/settings")
 def put_settings(body: dict = Body(), user=Depends(owner)):
-    values = {k: str(v).strip() for k, v in body.items() if k in EDITABLE}
-    if values.get("helper_provider", "claude") not in ("claude", "openrouter"):
-        raise HTTPException(400, "Unknown helper.")
-    if "openrouter_endpoint" in values:
-        url = urlsplit(values["openrouter_endpoint"])
-        local = url.hostname in ("localhost", "127.0.0.1", "::1")
-        if not url.hostname or not (url.scheme == "https" or (url.scheme == "http" and local)):
-            raise HTTPException(400, "The endpoint must be an https:// address.")
-        # A saved key belongs to the endpoint it was entered for.
-        if values["openrouter_endpoint"] != db.setting("openrouter_endpoint") and not values.get("openrouter_key"):
-            db.set_setting("openrouter_key", "")
+    values = {k: known_model(str(v).strip()) for k, v in body.items() if k in EDITABLE}
     for k, v in values.items():
         db.set_setting(k, v)
     return get_settings(user)
-
-
-@app.post("/api/settings/test")
-async def test_settings(user=Depends(owner)):
-    text = ""
-    try:
-        async for part in helper.standalone("Reply with one short sentence.", "Say hello.", user):
-            text += part
-    except helper.HelperError as e:
-        raise HTTPException(502, str(e)) from e
-    return {"reply": text.strip()}
-
-
-@app.get("/api/settings/helper-models")
-async def helper_models(_=Depends(owner)):
-    """What the OpenRouter endpoint offers, cheapest first."""
-    try:
-        return await helper.router_models()
-    except helper.HelperError as e:
-        raise HTTPException(502, str(e)) from e
 
 
 @app.get("/api/limits")
@@ -221,36 +187,60 @@ def home_of(user):
 
 
 def folder(user, value):
-    """Where a coding session works. Members stay in their own workspace folder; nobody works in the app's data,
-    a sign-in or a system folder."""
-    path = guard.resolve(str(value or "").strip() or "main", home_of(user))
+    """Where a coding session works: in the person's own projects folder, never in the app's data or a sign-in."""
+    home = home_of(user)
+    path = guard.resolve(str(value or "").strip() or "main", home)
     if path.exists() and not path.is_dir():
         raise HTTPException(400, "That path is a file, not a folder.")
-    if why := guard.folder_problem(path, user["role"] == "owner", home_of(user)):
+    if why := guard.folder_problem(path, False, home):
         raise HTTPException(403, why)
     return str(path)
 
 
-@app.get("/api/folders")
-def browse(path: str = "", user=Depends(me)):
-    """The folders in one folder, for picking a coding session's folder."""
-    home, boss = home_of(user), user["role"] == "owner"
+def in_home(user, path):
+    """A folder in the person's projects folder, which is made when missing. Anything outside it is refused."""
+    home = home_of(user)
     home.mkdir(parents=True, exist_ok=True)
     here = guard.resolve(path or home, home)
-    if not boss and not guard.inside(here, home):
-        here = home
+    if not guard.inside(here, home):
+        raise HTTPException(403, "You can only use folders inside your own projects folder.")
     if guard.is_secret(here):
         raise HTTPException(403, "This folder holds the app's data or a sign-in.")
+    return home, here
+
+
+@app.get("/api/folders")
+def browse(path: str = "", user=Depends(me)):
+    """The folders in one folder of the person's own projects folder, for picking a coding session's folder."""
+    home, here = in_home(user, path)
     if not here.is_dir():
         raise HTTPException(404, "That folder doesn't exist.")
     try:
         entries = sorted((e for e in os.scandir(here) if not e.name.startswith(".") and e.is_dir()), key=lambda e: e.name.lower())
     except OSError as e:
         raise HTTPException(403, "The app can't open this folder.") from e
-    shown = [e.name for e in entries[:500] if not guard.is_secret(guard.resolve(e.path)) and (boss or guard.inside(guard.resolve(e.path), home))]
-    up = here.parent if here != here.parent and (boss or here != home) else None
-    return {"path": str(here), "home": str(home), "up": str(up) if up else None, "folders": shown,
-            "more": len(entries) > 500, "problem": guard.folder_problem(here, boss, home)}
+    shown = [e.name for e in entries[:500] if guard.inside(p := guard.resolve(e.path), home) and not guard.is_secret(p)]
+    return {"path": str(here), "home": str(home), "up": str(here.parent) if here != home else None, "folders": shown,
+            "more": len(entries) > 500, "problem": guard.folder_problem(here, False, home)}
+
+
+@app.post("/api/folders")
+def make_folder(body: dict = Body(), user=Depends(me)):
+    """A new folder inside one of the person's folders."""
+    name = " ".join(str(body.get("name") or "").split())
+    if not name or name in (".", "..") or name.startswith(".") or re.search(r"[/\\\x00-\x1f]", name) or len(name) > 80:
+        raise HTTPException(400, "Use a name without / or \\, not starting with a dot, of at most 80 characters.")
+    _, parent = in_home(user, body.get("path"))
+    if not parent.is_dir():
+        raise HTTPException(404, "That folder doesn't exist.")
+    _, path = in_home(user, str(parent / name))
+    try:
+        path.mkdir()
+    except FileExistsError as e:
+        raise HTTPException(409, f"There is already a folder called {name} here.") from e
+    except OSError as e:
+        raise HTTPException(403, "The folder could not be made here.") from e
+    return {"path": str(path)}
 
 
 def title_from(text):
@@ -265,10 +255,10 @@ def known_model(value):
 
 
 @app.get("/api/sessions")
-def list_sessions(user=Depends(me)):
+async def list_sessions(user=Depends(me)):
     rows = db.all("SELECT * FROM sessions WHERE user_id=? ORDER BY updated DESC", user["id"])
     return {"sessions": rows, "home": str(WORKSPACES / user["name"]), "code_model": db.setting("code_model"),
-            "chat_model": db.setting("chat_model")}
+            "chat_model": db.setting("chat_model"), "helper": await helper.about()}
 
 
 @app.post("/api/sessions")
@@ -339,7 +329,7 @@ async def post_message(body: dict = Body(), s=Depends(mine), user=Depends(me)):
     if not all(f and f["session_id"] is None for f in attached):
         raise HTTPException(400, "An attachment is no longer there. Remove it and add it again.")
     text = text_field(body, "text") if not attached or str(body.get("text") or "").strip() else ""
-    if s["kind"] == "code" and (why := guard.folder_problem(s["cwd"], user["role"] == "owner", home_of(user))):
+    if s["kind"] == "code" and (why := guard.folder_problem(s["cwd"], False, home_of(user))):
         raise HTTPException(403, f"This session's folder can't be used any more: {why}")
     if reason := await meter.check(user):
         raise HTTPException(429, reason)

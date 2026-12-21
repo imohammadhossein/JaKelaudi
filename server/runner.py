@@ -58,6 +58,7 @@ class Live:
         self.turn = None          # id of the running turn
         self.started = 0
         self.spoke = False        # this turn produced visible text
+        self.thinking_since = None  # when Claude started the thinking block that is streaming now
         self.stopped = False      # the person (or the limit) stopped this turn
         self.asked = False        # this turn reached Claude
         self.queue = []           # message rows waiting for the running turn
@@ -179,6 +180,8 @@ class Live:
             cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], model=s["used_model"], add_dirs=[files.folder(self.sid)],
             permission_mode="default", settings=SAFE_SETTINGS,
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[self.screen], on_failure="block")]},
+            # Claude's reasoning comes back as a readable summary, shown while it thinks. It costs the same either way.
+            thinking={"type": "adaptive", "display": "summarized"},
             include_partial_messages=True, can_use_tool=self.ask, stderr=self.stderr.append, **setup,
         )
         error = None
@@ -250,7 +253,12 @@ class Live:
     def handle(self, m):
         if isinstance(m, StreamEvent):
             delta = m.event.get("delta") or {}
-            if m.parent_tool_use_id or m.event.get("type") != "content_block_delta":
+            if m.parent_tool_use_id:
+                return
+            if m.event.get("type") == "content_block_start" and (m.event.get("content_block") or {}).get("type") == "thinking":
+                self.thinking_since = time.time()
+                self.emit({"t": "thinking"})
+            if m.event.get("type") != "content_block_delta":
                 return
             if delta.get("type") == "text_delta":
                 self.emit({"t": "delta", "kind": "text", "text": delta["text"]})
@@ -266,8 +274,10 @@ class Live:
                 elif isinstance(b, TextBlock) and b.text.strip():
                     self.spoke = True
                     self.translate(self.add("text", text=b.text, error=m.error))
-                elif isinstance(b, ThinkingBlock) and b.thinking.strip():
-                    self.add("thinking", text=b.thinking)
+                elif isinstance(b, ThinkingBlock):
+                    since, self.thinking_since = self.thinking_since, None
+                    if b.thinking.strip() or since:  # how long it thought is worth showing even without the text
+                        self.add("thinking", text=b.thinking.strip(), seconds=round(time.time() - since, 1) if since else None)
         elif isinstance(m, UserMessage) and isinstance(m.content, list):
             for b in m.content:
                 if isinstance(b, ToolResultBlock) and b.tool_use_id in self.tools:
