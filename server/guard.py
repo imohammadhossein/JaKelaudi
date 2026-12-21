@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import DATA, HELPER_KEY_FILE, ROOT, USERS_FILE, WORKSPACES
+from .config import DATA, FILES, HELPER_KEY_FILE, ROOT, USERS_FILE, WORKSPACES
 
 TMP = Path("/tmp")
 QUIET = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom"}
@@ -58,7 +58,7 @@ def inside(p, root):
 def secrets():
     """Never read or changed by Claude: the app's data and accounts, and the sign-ins of Claude and other tools."""
     home = account_home()
-    out = [DATA, USERS_FILE, HELPER_KEY_FILE, Path("/etc/jakelaudi"), *(home / h for h in HIDDEN), Path("/root"), Path("/etc/shadow"),
+    out = [DATA, FILES, USERS_FILE, HELPER_KEY_FILE, Path("/etc/jakelaudi"), *(home / h for h in HIDDEN), Path("/root"), Path("/etc/shadow"),
            Path("/etc/gshadow"), Path("/etc/sudoers"), Path("/etc/sudoers.d"), Path("/etc/ssh")]
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         out.append(Path(os.environ["CLAUDE_CONFIG_DIR"]))
@@ -82,7 +82,7 @@ def writable(ctx):
 def file_problem(path, ctx, write=False):
     """Why Claude may not read (or change) this path, or None."""
     p = resolve(path, ctx.cwd)
-    if str(p) in QUIET or inside(p, ctx.files):
+    if str(p) in QUIET or (inside(p, ctx.files) and not write):  # the session's own attachments, which it may only read
         return None
     if is_secret(p):
         return f"{p} holds this app's data or a sign-in, so Claude may not {'change' if write else 'read'} it."
@@ -141,6 +141,8 @@ PIPE_SHELL = "Piping text into a shell runs commands that can't be checked first
 FETCHED = "Claude may not run code straight from the internet. Download it, look at it, then run the file."
 METADATA = "Claude may not reach the cloud provider's metadata service."
 UPLOAD = "Claude may not send files from this server to the internet."
+WHOLE = "Claude may not read everything under {}: it holds this app's data, a sign-in or other sessions' attachments. Name a folder inside it."
+SEARCHES = ("grep", "egrep", "fgrep", "rg", "ag", "ack")  # their first plain word is the pattern, not a folder
 GLOBAL = "Claude may not install tools for the whole server account. Install them into the project instead (a venv, node_modules)."
 GIT_LOSS = "Claude may not run Git commands that throw away work or rewrite shared history."
 GIT_SETUP = "Claude may not change Git settings that run commands."
@@ -326,6 +328,34 @@ def path_problem(word, ctx, write=False):
     return file_problem(word, ctx, write)
 
 
+def holds_secret(word, ctx):
+    """True when this folder has the app's data, a sign-in or the attachments somewhere inside it."""
+    p = resolve(expand(word, ctx), ctx.cwd)
+    return any(inside(s, p) and s != p for s in secrets())
+
+
+def whole_problem(name, args, ctx):
+    """Commands that read whole folders may not read one that holds something private (/tmp holds the attachments)."""
+    flags = [a for a in args if a.startswith("-")]
+    if name in SEARCHES:
+        if name in ("grep", "egrep", "fgrep") and not any(re.fullmatch(r"-\w*[rR]\w*|--recursive|--dereference-recursive|--directories=recurse", a) for a in flags):
+            return None
+        words = plain(args)
+        if not any(a in ("-e", "-f", "--regexp", "--file") or a.startswith(("--regexp=", "--file=")) for a in flags):
+            words = words[1:]  # the pattern
+        folders = words or ["."]
+    elif name == "cp" and any(re.fullmatch(r"-\w*[rRa]\w*|--recursive|--archive", a) for a in flags):
+        folders = plain(args)[:-1]
+    elif name in ("tar", "zip", "7z", "rsync", "scp"):
+        folders = plain(args)
+    else:
+        return None
+    for word in folders:
+        if holds_secret(word, ctx):
+            return WHOLE.format(word)
+    return None
+
+
 def git_problem(args):
     i = 0
     while i < len(args) and args[i].startswith("-"):
@@ -418,6 +448,8 @@ def command_problem(words, redirects, ctx, depth):
                 end = next((i for i, a in enumerate(inner) if a in (";", "+", "\\;")), len(inner))
                 if why := command_problem(inner[:end], [], ctx, depth + 1):
                     return why
+    if why := whole_problem(name, args, ctx):
+        return why
     if name == "rm" and any(re.fullmatch(r"-\w*[rR]\w*|--recursive", a) for a in args):
         for target in plain(args):
             target = expand(target, ctx)
@@ -521,6 +553,8 @@ def check(tool, data, ctx):
             key, write = FILE_TOOLS[tool]
             if why := file_problem(str(data.get(key) or ctx.cwd), ctx, write):
                 return why
+            if tool == "Grep" and holds_secret(str(data.get("path") or ctx.cwd), ctx):
+                return WHOLE.format(data.get("path"))
             if tool in ("Glob", "Grep"):
                 for extra in (data.get("pattern"), data.get("glob")):
                     if isinstance(extra, str) and extra.startswith(("/", "~")) and (why := path_problem(extra, ctx)):

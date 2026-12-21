@@ -32,11 +32,21 @@ async def lifespan(_):
     await accounts.sync()
     if not db.one("SELECT 1 FROM users WHERE active=1"):
         log.error("No accounts yet. Define them in %s; users.example.json shows how.", USERS_FILE)
-    tasks = [asyncio.create_task(c) for c in (meter.refresh(), meter.watch(), runner.sweep(), accounts.watch())]
+    tasks = [asyncio.create_task(c) for c in (meter.refresh(), meter.watch(), runner.sweep(), accounts.watch(), sweep_files())]
     yield
     for t in tasks:
         t.cancel()
     await runner.shutdown()
+
+
+async def sweep_files():
+    """Attachments are temporary: the old ones are deleted every few minutes."""
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await asyncio.to_thread(files.sweep)
+        except Exception:  # noqa: BLE001 - tried again next time
+            log.exception("deleting old attachments failed")
 
 
 async def accounts_changed(removed, signed_out):
@@ -288,7 +298,7 @@ async def edit_session(body: dict = Body(), s=Depends(mine)):
     client = live and live.client
     try:
         if "mode" in body:
-            raise HTTPException(400, "Permissions are fixed: Claude asks before it acts, and dangerous actions are always refused.")
+            raise HTTPException(400, "Permissions are fixed: a reviewer checks every action, and dangerous actions are always refused.")
         if "model" in body:
             # Takes effect with the next message; a running turn keeps its model.
             db.run("UPDATE sessions SET model=? WHERE id=?", known_model(body["model"]), s["id"])
@@ -335,18 +345,12 @@ async def post_message(body: dict = Body(), s=Depends(mine), user=Depends(me)):
         raise HTTPException(429, reason)
     if not all(files.get(user["id"], f["id"]) for f in attached):
         raise HTTPException(409, "This message was already sent.")
-    original = body.get("original") if isinstance(body.get("original"), str) else None
-    changed = {}
     if not s["title"]:
-        changed["title"] = title_from(original or text or attached[0]["name"])
-    if isinstance(body.get("lang"), str):  # the message was rewritten in English: replies come back in its language
-        changed["lang"] = reply_language(body["lang"])
-    if changed:
-        db.run(f"UPDATE sessions SET {', '.join(k + '=?' for k in changed)} WHERE id=?", *changed.values(), s["id"])
+        db.run("UPDATE sessions SET title=? WHERE id=?", title_from(text or attached[0]["name"]), s["id"])
         s = db.one("SELECT * FROM sessions WHERE id=?", s["id"])
         hub.send(s["user_id"], {"t": "session", "sid": s["id"], "session": s})
-    # Starting Claude takes a moment; progress arrives over the WebSocket.
-    keep(asyncio.create_task(runner.get(s).send(text, attached, original[:200_000] if original else None)))
+    # Starting Claude takes a moment; progress arrives over the WebSocket. The helper rewrites the message first.
+    keep(asyncio.create_task(runner.get(s).send(text, attached)))
     return {}
 
 
@@ -407,15 +411,13 @@ async def improve(body: dict = Body(), user=Depends(me)):
 
 @app.post("/api/files")
 async def upload(request: Request, name: str, user=Depends(me)):
-    """The body is the file itself."""
-    data = bytearray()
-    async for chunk in request.stream():
-        data += chunk
-        if len(data) > files.MAX_FILE:
-            raise HTTPException(413, f"A file can be at most {files.MAX_FILE // 2**20} MB.")
-    if not data:
-        raise HTTPException(400, "That file is empty.")
-    return files.save(user["id"], name, bytes(data))
+    """The body is the file itself. It goes straight to a temporary file, which is deleted later."""
+    try:
+        return await files.receive(user["id"], name, request.stream())
+    except files.TooLarge:
+        raise HTTPException(413, f"A file can be at most {files.MAX_FILE // 2**20} MB.") from None
+    except ValueError:
+        raise HTTPException(400, "That file is empty.") from None
 
 
 def my_file(fid: str, user=Depends(me)):

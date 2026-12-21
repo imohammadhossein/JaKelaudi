@@ -75,6 +75,7 @@ const ICONS = {
   moon: "M19.5 14.6A7.6 7.6 0 0 1 9.4 4.5a7.6 7.6 0 1 0 10.1 10.1z",
   auto: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 3.5v17",
   check: "M5 12.5l4.5 4.5L19 7.5",
+  shield: "M12 3.5l7 2.6v5.4c0 4.4-2.9 8-7 9.5-4.1-1.5-7-5.1-7-9.5V6.1zM8.8 12.2l2.2 2.2 4.2-4.4",
 };
 function icon(name, cls) {
   const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"), path = document.createElementNS(NS, "path");
@@ -93,9 +94,9 @@ const state = {
   newModel: "auto",    // the model a not-yet-created session will use
   messages: new Map(), live: { text: "", thinking: "" }, commands: [],
   thinking: null,      // when Claude started the reasoning it is streaming now
-  helper: null,        // the light model behind Improve, Auto and translations
-  drafts: {}, files: {}, before: {}, langs: {},  // per session: message box text, attachments, text before "Improve", the language it was in
-  flipped: new Set(),  // messages shown the other way round: a translated reply in English, or your message as it was sent
+  helper: null,        // the light models behind the rewrites, Auto, translations and the reviewer
+  drafts: {}, files: {},  // per session: message box text and attachments
+  flipped: new Set(),  // translated replies shown as Claude wrote them, in English
 };
 const ui = {};         // long-lived elements
 const catalog = () => state.limits?.catalog || [];
@@ -353,7 +354,7 @@ function drawLists() {
     h("button", { class: "item", "aria-current": String(s.id === state.open?.id), onclick: () => { location.hash = s.id; ui.shell.classList.remove("open"); } },
       h("span", { class: "dot " + s.status, title: { running: "Working", waiting: "Waiting for you", idle: "Idle" }[s.status] }),
       h("span", { class: "txt" }, h("span", { class: "name", dir: "auto" }, s.title || "Untitled"),
-        h("span", { class: "sub" }, s.status === "waiting" ? "Waiting for your approval" : kindOf(s) === "chat" ? when(s.updated) : base(s.cwd)))))
+        h("span", { class: "sub" }, s.status === "waiting" ? "Waiting for your answer" : kindOf(s) === "chat" ? when(s.updated) : base(s.cwd)))))
     : [h("p", { class: "none" }, "None yet")]));
 }
 
@@ -419,10 +420,7 @@ function drawHead() {
     h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || SECTIONS[state.section].title),
       s?.cwd && !inChat() && h("div", { class: "path", title: s.cwd }, icon("folder"), h("span", {}, shortPath(s.cwd)))),
     h("div", { class: "tools" }, ...[
-      s?.lang && h("button", { class: "tag", title: `Claude’s replies are translated into ${s.lang}. Click to stop and show them as Claude wrote them, in English.`, onclick: async () => {
-        try { state.open = await patch("/sessions/" + s.id, { lang: "English" }); drawHead(); } catch (x) { alert(x.message); }
-      } }, `Replies in ${s.lang}`, icon("x")),
-      s?.mode === "plan" && h("span", { class: "tag", title: "Claude is planning. It changes nothing until you approve its plan." }, "Planning"),
+      s?.mode === "plan" && h("span", { class: "tag", title: "Claude is planning. It changes nothing while it plans." }, "Planning"),
       s && h("button", { class: "btn quiet icon", title: "Rename", "aria-label": "Rename", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, icon("pen")),
       s && h("button", { class: "btn quiet icon danger", title: "Delete", "aria-label": "Delete", onclick: async () => {
         if (confirm(inChat() ? "Delete this chat and its attachments?" : "Delete this session? The conversation and its attachments are removed. Files in the project folder stay.")) await api("DELETE", "/sessions/" + s.id);
@@ -444,7 +442,7 @@ function drawEmpty() {
     h("div", { class: "hello" }, icon("sun"), greeting()),
     h("h2", {}, chat ? "How can I help today?" : "What should Claude work on?"),
     h("p", {}, chat ? "Ask anything, or attach pictures and documents to talk about them. Claude can search the web; it doesn’t change any files."
-      : "Claude Code works in the project folder below. It asks before it changes files or runs commands, and anything dangerous is refused.")));
+      : "Claude Code works in the project folder below. A reviewer checks every change and command before it runs, and anything dangerous is refused.")));
 }
 
 // ---- transcript --------------------------------------------------------------------------
@@ -466,9 +464,8 @@ function putMessage(m, arriving = false) {
 
 function view(m) {
   if (m.type === "user") {
-    const sent = !m.original || state.flipped.has(m.id);
-    return h("div", { class: "user", dir: "auto" }, m.files?.length > 0 && h("div", { class: "files" }, m.files.map((f) => chip(f))), sent ? m.text : m.original,
-      m.original && h("button", { class: "flip", type: "button", onclick: () => flip(m) }, sent ? "Show what you wrote" : "Show the English that was sent"),
+    // The person's own words. Messages from before the quiet rewrite kept them in "original".
+    return h("div", { class: "user", dir: "auto" }, m.files?.length > 0 && h("div", { class: "files" }, m.files.map((f) => chip(f))), m.original || m.text,
       m.queued && h("span", { class: "note" }, "Queued until Claude finishes"), m.unsent && h("span", { class: "note" }, "Not sent"));
   }
   if (m.type === "text") return replyView(m);
@@ -531,15 +528,18 @@ function inputView(tool, input) {
 function toolView(m) {
   // Questions and plans have their own card.
   if (["AskUserQuestion", "ExitPlanMode"].includes(m.tool)) return h("div", { hidden: true });
-  const status = { running: "Running", waiting: "Needs your approval", done: "", error: "Failed", stopped: "Stopped", blocked: "Blocked" }[m.state];
-  const blocked = m.state === "blocked";  // refused by the server's safety rules before it ran
+  const status = { running: "Running", reviewing: "Reviewing", waiting: "Needs your approval", done: "", error: "Failed", stopped: "Stopped", blocked: "Blocked", refused: "Refused" }[m.state];
+  // Blocked: by the server's fixed safety rules. Refused: by the reviewer, who decides in the person's place.
+  const blocked = m.state === "blocked" || m.state === "refused";
+  const ok = m.review?.ok && h("span", { class: "reviewed", title: `The reviewer allowed this: ${m.review.why}` }, icon("shield"));
   return h("details", { class: "tool" + (m.parent ? " child" : "") + (blocked ? " blocked" : "") },
-    h("summary", {}, h("span", { class: "dot " + (["running", "waiting", "blocked", "error", "done"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), status && h("span", { class: "st " + m.state }, status),
+    h("summary", {}, h("span", { class: "dot " + (["running", "reviewing", "waiting", "blocked", "refused", "error", "done"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), ok, status && h("span", { class: "st " + m.state }, status),
       blocked && m.result && h("span", { class: "why" }, m.result)),
-    h("div", { class: "body" }, ...inputView(m.tool, m.input), m.result && !blocked && h("pre", { class: "block" }, m.result)));
+    h("div", { class: "body" }, ...inputView(m.tool, m.input), m.review && h("div", { class: "hint" }, `${m.review.ok ? "Allowed" : "Refused"} by the reviewer: ${m.review.why}`),
+      m.result && !blocked && h("pre", { class: "block" }, m.result)));
 }
 
-const SETTLED = { allowed: "You allowed this", always: "You allowed this from now on", denied: "You declined this", expired: "No longer waiting" };
+const SETTLED = { allowed: "You allowed this", always: "You allowed this from now on", denied: "You declined this", expired: "No longer waiting", auto: "Claude went ahead with this plan; each step is reviewed" };
 const TITLES = { Write: "Claude wants to create a file", Edit: "Claude wants to edit a file", Bash: "Claude wants to run a command", ExitPlanMode: "Claude’s plan is ready" };
 
 async function decide(m, body, el) {
@@ -622,26 +622,20 @@ function drawFoot(rebuild) {
     ui.stop = h("button", { class: "btn stop", title: "Stop Claude", "aria-label": "Stop", onclick: () => post(`/sessions/${state.open.id}/stop`).catch((x) => fail(x)) }, icon("stop", "solid"));
     ui.send = h("button", { class: "btn primary send", title: "Send", "aria-label": "Send", onclick: send }, icon("up"));
     const chooser = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { addFiles(chooser.files); chooser.value = ""; } });
-    ui.improve = h("button", { class: "btn quiet", title: (inChat() ? "Rewrite this message in clear English." : "Rewrite this as a clear English prompt.") + " Write in any language: replies come back in yours. You can check it before sending.", "aria-label": "Improve", onclick: improve }, icon("spark"), h("span", { class: "wide" }, "Improve"));
-    ui.undo = h("button", { class: "btn quiet", onclick: () => { setText(state.before[key]); delete state.before[key]; delete state.langs[key]; drawFoot(); } }, "Use my words");
     ui.model = h("button", { class: "btn quiet model-btn", title: "Model", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleModels });
     ui.models = h("div", { class: "cmds models", role: "menu", hidden: true });
     ui.cmds = h("div", { class: "cmds", role: "listbox", hidden: true });
     ui.files = h("div", { class: "files" });
     ui.setup = !state.open && !inChat() && setupRow();
     ui.foot.replaceChildren(...[ui.setup, h("div", { class: "box" }, ui.cmds, ui.models, ui.files, ui.input,
-      h("div", { class: "acts" }, h("button", { class: "btn quiet icon", title: "Attach images or documents. You can also paste or drop them here.", "aria-label": "Attach files", onclick: () => chooser.click() }, icon("clip")), chooser, ui.improve, ui.undo, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
+      h("div", { class: "acts" }, h("button", { class: "btn quiet icon", title: "Attach images or documents. You can also paste or drop them here.", "aria-label": "Attach files", onclick: () => chooser.click() }, icon("clip")), chooser, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
     size(); drawModel(); drawFiles();
     if (matchMedia("(min-width: 821px)").matches) ui.input.focus();
   }
   const text = ui.input.value.trim(), files = state.files[key] || [];
-  const lang = key in state.before && state.langs[key];
-  if (!ui.hint.classList.contains("error")) ui.hint.textContent = ui.improving ? "Rewriting in English…" : busy ? "What you send now waits its turn" : lang && lang !== "English" ? `Replies will be shown in ${lang}` : "";
+  if (!ui.hint.classList.contains("error")) ui.hint.textContent = busy ? "What you send now waits its turn" : "";
   ui.stop.hidden = !busy;
-  ui.improve.hidden = key in state.before;
-  ui.undo.hidden = !(key in state.before) || !!ui.improving;
-  ui.improve.disabled = !text || (!inChat() && text.startsWith("/"));
-  ui.send.disabled = !!(ui.sending || ui.improving) || files.some((f) => !f.id) || (!text && !files.length);
+  ui.send.disabled = !!ui.sending || files.some((f) => !f.id) || (!text && !files.length);
 }
 
 function setText(text) { state.drafts[ui.footKey] = ui.input.value = text; size(); }
@@ -708,16 +702,21 @@ function drawModels() {
 }
 
 // The light model that rewrites, picks models and translates. On OpenRouter it is billed to that key, not to your limits.
+const JOBS = { "Helper": "Rewrites your messages, translates replies, picks models", "Reviewer": "Allows or refuses each action",
+  "Helper and reviewer": "Rewrites, translates, picks models, reviews actions" };
 function helperRow() {
-  const hp = state.helper;
-  if (!hp) return [];
-  const used = (state.limits?.models || {})[hp.id], router = hp.via === "openrouter";
-  const price = hp.price ? `${usd(hp.price[0])} / ${usd(hp.price[1])}` : "–";
-  const spent = router ? (used?.cost ? `$${used.cost.toFixed(used.cost < 0.01 ? 4 : 2)}` : "$0") : "In Haiku";
-  return [h("div", { class: "helper" }, h("div", { class: "mrow mhead" }, h("span", {}, "Helper"), h("span", {}, "In / out"), h("span", {}, "This week")),
-    h("div", { class: "mrow", title: used ? `${Math.round(used.tokens).toLocaleString()} tokens this week` : "" },
-      h("span", { class: "txt" }, h("span", { class: "name" }, hp.name), h("span", { class: "sub" }, router ? "On OpenRouter, billed to its key" : "Claude, counted in your limits")),
-      h("span", {}, price), h("span", {}, spent)))];
+  const jobs = state.helper;
+  if (!jobs?.length) return [];
+  const rows = jobs.map((hp) => {
+    const used = (state.limits?.models || {})[hp.id], router = hp.via === "openrouter";
+    const price = hp.price ? `${usd(hp.price[0])} / ${usd(hp.price[1])}` : "–";
+    const spent = router ? (used?.cost ? `$${used.cost.toFixed(used.cost < 0.01 ? 4 : 2)}` : "$0") : "In Haiku";
+    const tip = [hp.id, router ? "On OpenRouter, billed to its key, not your limits" : "Claude, counted in your limits", used && `${Math.round(used.tokens).toLocaleString()} tokens this week`];
+    return h("div", { class: "mrow", title: tip.filter(Boolean).join(" · ") },
+      h("span", { class: "txt" }, h("span", { class: "name" }, hp.name), h("span", { class: "sub" }, JOBS[hp.job] || hp.job)),
+      h("span", {}, price), h("span", {}, spent));
+  });
+  return [h("div", { class: "helper" }, h("div", { class: "mrow mhead" }, h("span", {}, "Helpers"), h("span", {}, "In / out"), h("span", {}, "This week")), ...rows)];
 }
 
 function toggleModels() {
@@ -743,25 +742,6 @@ async function setModel(value) {
   drawModel();
 }
 
-// ---- rewriting the prompt
-async function improve() {
-  const key = ui.footKey, box = ui.input, own = box.value;
-  state.before[key] = own; delete state.langs[key]; ui.improving = true; box.readOnly = true; drawFoot();
-  let text = "";
-  try {
-    const r = await api("POST", "/improve", { text: own, session: state.open?.id ?? null, kind: inChat() ? "chat" : "code" });
-    if (r.headers.get("x-jak-lang")) state.langs[key] = r.headers.get("x-jak-lang");
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    for (let x; !(x = await reader.read()).done;) { text += x.value; state.drafts[key] = box.value = text; if (box === ui.input) size(); }
-    if (!text.trim()) throw new Error("The helper sent back nothing.");
-  } catch (x) {
-    state.drafts[key] = box.value = own; delete state.before[key]; delete state.langs[key];
-    fail(x instanceof TypeError ? new Error("The rewrite was cut off, so your text is unchanged.") : x);
-  }
-  ui.improving = false; box.readOnly = false;
-  if (box === ui.input) { size(); box.focus(); }
-  drawFoot();
-}
 
 function size() { ui.input.style.height = "auto"; ui.input.style.height = Math.max(ui.input.scrollHeight, 52) + "px"; }
 function fail(x) { ui.hint.className = "error"; ui.hint.textContent = x.message; setTimeout(() => { ui.hint.className = "hint"; drawFoot(); }, 8000); }
@@ -831,8 +811,6 @@ async function browse(input) {
 
 async function send() {
   const text = ui.input.value.trim(), key = ui.footKey, files = state.files[key] || [];
-  // A message rewritten in English carries the person's own words and their language, so replies come back in it.
-  const rewritten = key in state.before ? { original: state.before[key], ...(state.langs[key] ? { lang: state.langs[key] } : {}) } : {};
   drawFoot();
   if (ui.send.disabled) return;
   ui.sending = true; drawFoot();
@@ -842,11 +820,12 @@ async function send() {
       const kind = state.section;
       s = await post("/sessions", { kind, model: state.newModel, ...(kind === "code" ? readSetup(ui.setup) : {}) });
       // The message moves to the new session's box until it is accepted.
-      for (const part of ["drafts", "files", "before", "langs"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
+      for (const part of ["drafts", "files"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
       await openNew(s);
     }
-    await post(`/sessions/${s.id}/messages`, { text, files: files.map((f) => f.id), ...rewritten });
-    for (const part of ["drafts", "files", "before", "langs"]) delete state[part][s.id];
+    // Sent as written: the server's helper rewrites it in clear English, and replies come back in the person's language.
+    await post(`/sessions/${s.id}/messages`, { text, files: files.map((f) => f.id) });
+    for (const part of ["drafts", "files"]) delete state[part][s.id];
     if (ui.footKey === s.id) { ui.input.value = ""; size(); drawFiles(); ui.scroll.scrollTop = ui.scroll.scrollHeight; }
   } catch (x) { fail(x); }
   ui.sending = false; drawFoot();

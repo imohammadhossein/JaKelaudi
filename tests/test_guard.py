@@ -8,9 +8,10 @@ import pytest
 
 os.environ.setdefault("JAK_DATA", tempfile.mkdtemp())
 os.environ.setdefault("JAK_WORKSPACES", tempfile.mkdtemp())
+os.environ.setdefault("JAK_FILES", tempfile.mkdtemp())
 from server import guard  # noqa: E402
 
-WS, DATA = guard.resolve(guard.WORKSPACES), guard.resolve(guard.DATA)
+WS, DATA, FILES = guard.resolve(guard.WORKSPACES), guard.resolve(guard.DATA), guard.resolve(guard.FILES)
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def ctx(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     cwd = WS / "kim" / "demo"
     cwd.mkdir(parents=True, exist_ok=True)
-    return guard.Context(owner=False, home=WS / "kim", cwd=cwd, files=DATA / "files" / "s1")
+    return guard.Context(owner=False, home=WS / "kim", cwd=cwd, files=FILES / "s1")
 
 
 def owner(ctx):
@@ -85,7 +86,7 @@ def test_dangerous_commands_are_refused(ctx):
 
 def test_private_places(ctx):
     me = ctx.home
-    for command in (f"cat {DATA}/app.db", f"sqlite3 {DATA}/app.db .dump", f"cp {DATA}/files/other/x.txt .",
+    for command in (f"cat {DATA}/app.db", f"sqlite3 {DATA}/app.db .dump", f"cp {FILES}/other/x.txt .", f"ls {FILES}",
                     "cat ~/.claude/.credentials.json", "cat $HOME/.claude.json", "ls ~/.ssh", "cat /etc/shadow",
                     f"cat {guard.USERS_FILE}", f"cat {guard.HELPER_KEY_FILE}", "cat /proc/1/environ", f"ls {DATA.parent}/*", "echo x >> ~/.bashrc",
                     "cp evil ~/.local/bin/ssh-keygen", "mkdir -p ~/.config/autostart", f"cd {DATA} && ls",
@@ -95,8 +96,21 @@ def test_private_places(ctx):
     for command in (f"ls {WS}", f"cat {WS}/boss/main/notes.txt", "cat ../../boss/x", f"ls {WS}/*"):
         assert "another account" in (guard.check("Bash", {"command": command}, ctx) or "") or "other accounts" in guard.check("Bash", {"command": command}, ctx), command
     assert guard.check("Bash", {"command": f"ls {me} && cat {me}/demo/x"}, ctx) is None
-    # The session's own attachments are readable, wherever they are kept.
+    # The session's own attachments are readable, wherever they are kept, but not changed.
     assert guard.check("Bash", {"command": f"unzip {ctx.files}/x.zip -d data/ && cat {ctx.files}/notes.txt"}, ctx) is None
+    assert guard.check("Read", {"file_path": f"{ctx.files}/notes.txt"}, ctx) is None
+    assert guard.check("Write", {"file_path": f"{ctx.files}/notes.txt", "content": "x"}, ctx)
+    assert guard.check("Bash", {"command": f"echo x >> {ctx.files}/notes.txt"}, ctx)
+    # Attachments are kept under /tmp: reading all of it would reach other sessions' files. Ordinary searches are fine.
+    top = FILES.parent
+    for command in (f"grep -r password {top}", f"grep -R -e key {top}", f"rg token {top}", f"cp -r {top} ./copy", f"tar czf all.tgz {top}",
+                    f"rsync -a {top}/ backup/", f"zip -r all.zip {top}"):
+        assert "everything under" in (guard.check("Bash", {"command": command}, ctx) or ""), command
+    assert "everything under" in guard.check("Grep", {"pattern": "key", "path": str(top)}, ctx)
+    for command in ("grep -rn TODO .", "grep -r / src", "rg TODO", "rg -n TODO src", "cp -r src backup", "tar xzf a.tgz", f"grep x {top}/notes.txt",
+                    f"ls {top}", f"cp a.txt {top}/b.txt"):
+        assert guard.check("Bash", {"command": command}, ctx) is None, command
+    assert guard.check("Grep", {"pattern": "TODO"}, ctx) is None
     # Writing only where projects are.
     for command in ("echo x > /etc/hosts", "tee /etc/cron.d/x < f", "touch /var/tmp/x", "cp a /opt/x"):
         assert "project folders" in guard.check("Bash", {"command": command}, ctx), command

@@ -9,11 +9,18 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("JAK_DATA", ROOT / "data"))
 WORKSPACES = Path(os.environ.get("JAK_WORKSPACES", ROOT / "workspaces"))
 USERS_FILE = Path(os.environ.get("JAK_USERS", ROOT / "users.json"))  # accounts, keys and limits; the app only reads it
-# The helper, a light model behind Improve, Auto and translated replies, runs on OpenRouter with the key in this file
-# (next to the accounts file, owned by root). Without a key it runs on Claude Haiku, which counts toward the limits.
+# Attachments are kept in a temporary folder (the service's own /tmp, emptied when it restarts), and deleted after
+# FILES_KEEP seconds, sent or not.
+FILES = Path(os.environ.get("JAK_FILES", "/tmp/jakelaudi-files"))
+FILES_KEEP = int(os.environ.get("JAK_FILES_KEEP", 24 * 3600))
+# The helper, the light models that rewrite each message, pick models, translate replies and review Claude's actions,
+# runs on OpenRouter with the key in this file (next to the accounts file, owned by root). Without a key it runs on
+# Claude Haiku, which counts toward the limits.
 HELPER_KEY_FILE = Path(os.environ.get("JAK_HELPER_KEY", USERS_FILE.parent / "openrouter.key"))
 HELPER_URL = os.environ.get("JAK_HELPER_URL", "https://openrouter.ai/api/v1").rstrip("/")
-HELPER_MODEL = os.environ.get("JAK_HELPER_MODEL", "anthropic/claude-haiku-5.5")
+# Chosen by testing the helper's jobs on real requests: both were right in all of them, and cost less than Haiku.
+HELPER_MODEL = os.environ.get("JAK_HELPER_MODEL", "google/gemma-4-26b-a4b-it")  # rewrites, translations, Auto
+REVIEW_MODEL = os.environ.get("JAK_REVIEW_MODEL", "mistralai/mistral-5-nano")  # allows or refuses Claude's actions
 WEB = ROOT / "web"
 
 # The Claude Code that ships with the SDK, so the two always fit together.

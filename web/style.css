@@ -123,7 +123,8 @@ label.field input, label.field select { width: 100%; font-weight: 400; font-size
 .dot.running { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); animation: pulse 1.6s ease-in-out infinite; }
 .dot.waiting { background: var(--wait); box-shadow: 0 0 0 3px color-mix(in srgb, var(--wait) 24%, transparent); }
 .dot.done { background: var(--sage); }
-.dot.blocked, .dot.error { background: var(--bad); }
+.dot.blocked, .dot.refused, .dot.error { background: var(--bad); }
+.dot.reviewing { background: var(--wait); animation: pulse 1.2s ease-in-out infinite; }
 
 .limits { padding: 14px 18px 14px; display: grid; gap: 12px; border-top: 1px solid var(--line); }
 .meter .row { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; color: var(--soft); }
@@ -185,7 +186,6 @@ button.tag:hover { border-color: var(--line-strong); color: var(--ink); }
 .user .note { display: block; font-size: 12.5px; color: var(--soft); margin-top: 3px; white-space: normal; }
 .flip { border: 0; background: none; padding: 0; color: var(--accent); font-size: 12.5px; font-weight: 560; }
 .flip:hover { text-decoration: underline; }
-.user .flip { display: block; margin-top: 4px; white-space: normal; }
 .reply { line-height: 1.68; }
 .trans { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12.5px; color: var(--faint); }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
@@ -228,8 +228,11 @@ button.tag:hover { border-color: var(--line-strong); color: var(--ink); }
 .tool .label { font-weight: 600; flex: none; }
 .tool .arg { font: 12.5px var(--mono); color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .tool .st { font-size: 12.5px; color: var(--faint); flex: none; }
-.tool .st.error, .tool .st.blocked { color: var(--bad); }
-.tool .st.blocked { font-weight: 650; }
+.tool .st.error, .tool .st.blocked, .tool .st.refused { color: var(--bad); }
+.tool .st.blocked, .tool .st.refused { font-weight: 650; }
+.tool .st.reviewing { color: var(--wait); }
+.tool .reviewed { display: inline-flex; color: var(--sage); opacity: .85; flex: none; }
+.tool .reviewed .ic { width: 15px; height: 15px; }
 .tool.blocked { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
 .tool.blocked summary { flex-wrap: wrap; row-gap: 3px; }
 .tool .why { flex-basis: 100%; padding-left: 17px; font-size: 13px; color: var(--bad); }

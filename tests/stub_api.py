@@ -8,7 +8,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 app = FastAPI()
-calls = []
+calls = []         # to the Anthropic side: these use the plan
+router_calls = []  # to the OpenRouter side: billed to its key, not the plan
 
 SUMMARY = """Done. `hello.py` prints a greeting, and I ran it to check.
 
@@ -33,11 +34,36 @@ def pretend(text):
     return re.sub(r"[^\W\d_]{3,}", lambda m: m[0][::-1], text)
 
 
+def written(body):
+    """All the text of a request's messages."""
+    out = []
+    for m in body["messages"]:
+        parts = m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}]
+        out += [p.get("text", "") for p in parts if p.get("type") == "text"]
+    return "\n".join(out)
+
+
+def between(text, tag):
+    return text.split(f"<{tag}>\n")[-1].split(f"\n</{tag}>")[0]
+
+
 def blocks_for(body):
     system = json.dumps(body.get("system", ""))
     if "Language: <the language the person wrote in" in system:  # the rewriter
-        request = json.dumps(body["messages"]).split("<request>")[-1]
-        return [("text", "Language: %s\n---\n%s" % ("Persian" if "\\u06" in request else "English", DRAFT))]
+        request = between(written(body), "request")
+        if re.search("[\u0600-\u06ff]", request) or "plz" in request:  # rewritten; scripted words pass through as they are
+            return [("text", "Language: %s\n---\n%s" % ("Persian" if re.search("[\u0600-\u06ff]", request) else "English", DRAFT))]
+        if "LONGWINDED" in request:  # does the task instead of rewriting it
+            return [("text", "Language: English\n---\n" + "Here is everything. " * 200)]
+        return [("text", "Language: English\n---\n" + request)]
+    if "You are the safety reviewer" in system:
+        text = written(body)
+        request, action = between(text, "request"), between(text, "action")
+        if "NOPE" in request:
+            return [("text", "The request does not ask for this.\nDENY: the request does not ask for " + action.splitlines()[0][:60])]
+        if "MUMBLE" in request:
+            return [("text", "I suppose that is fine")]
+        return [("text", "ALLOW: part of the request")]
     if "You translate a reply" in system:
         language = system.split("You translate a reply from an AI assistant into ")[1].split(",")[0]
         text = json.loads(json.dumps(body["messages"]).split("<reply>\\n")[-1].split("\\n</reply>")[0].join('""'))
@@ -150,7 +176,7 @@ async def router(request: Request):
     if request.headers.get("authorization") != "Bearer sk-or-test":
         return JSONResponse({"error": {"message": "No auth credentials found", "code": 401}}, 401)
     body = await request.json()
-    calls.append(body)
+    router_calls.append(body)
     system = "".join(m["content"] for m in body["messages"] if m["role"] == "system")
     said = "".join(b[1] for b in blocks_for({"system": system, "messages": [m for m in body["messages"] if m["role"] != "system"]}) if b[0] != "tool")
 
