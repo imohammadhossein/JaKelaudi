@@ -18,7 +18,7 @@ from PIL import Image
 from tests.stub_api import pretend
 
 ROOT = Path(__file__).parent.parent
-PORT = 8951
+PORT = int(os.environ.get("JAK_TEST_PORT", 8951))  # the stub model listens on the next one
 URL = f"http://127.0.0.1:{PORT}"
 PW = "correct horse battery"
 

@@ -22,6 +22,11 @@ HELPER_URL = os.environ.get("JAK_HELPER_URL", "https://openrouter.ai/api/v1").rs
 HELPER_MODEL = os.environ.get("JAK_HELPER_MODEL", "google/gemma-4-26b-a4b-it")  # rewrites, translations, Auto
 REVIEW_MODEL = os.environ.get("JAK_REVIEW_MODEL", "mistralai/mistral-5-nano")  # allows or refuses Claude's actions
 WEB = ROOT / "web"
+# Coding sessions on other servers, over SSH. The app never connects to this machine itself, nor to private networks,
+# unless this says so: "private" allows private network addresses (10.x, 192.168.x and the like). "local", which also
+# allows this machine, is for tests only.
+SSH_ALLOW = {w.strip() for w in os.environ.get("JAK_SSH_ALLOW", "").split(",") if w.strip()}
+SSH_IDLE = int(os.environ.get("JAK_SSH_IDLE", 15 * 60))  # an unused connection closes after this many seconds
 
 # The Claude Code that ships with the SDK, so the two always fit together.
 _bundled = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"

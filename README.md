@@ -115,6 +115,36 @@ Separate from the website's accounts, and any Claude account works. As root on t
 
 Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page for changing it.
 
+## Other servers
+
+A coding session can also work on another server of yours, over SSH: under the message box, pick **Another server**,
+then type the server as `user@host` (or `user@host:port`) and a folder there (a full path, or `~/name` in the home
+folder; it is made if missing). Nothing has to be installed on that server: it only needs SSH and your key in the
+user's `~/.ssh/authorized_keys`.
+
+- JaKelaudi's server makes the SSH connection, and **your browser signs the login** with your SSH key (Ed25519 or RSA,
+  in the OpenSSH format, as made by `ssh-keygen`). Choose the key file in the sign-in card; the page opens it there and
+  only the public key and one signature leave the page. Keys on hardware tokens (`-sk` keys) and ECDSA keys can't sign
+  in a browser. Before signing, the page checks that what it signs is an SSH login for that user, with that key, bound
+  to the server key you trusted. With **Keep the key open** ticked, reconnecting to the same server signs in by itself
+  while the page stays open; closing the page forgets the key.
+- The first connection shows the server's key fingerprint to compare and trust; it is remembered for your account and
+  checked on every connection. If it changes, the card says so plainly and **Don't connect** is the default.
+- Claude works there with tools that act on that server: Bash, Read, Write, Edit, Glob and Grep, as the SSH user, with
+  no terminal. The connection closes after 15 minutes unused (`JAK_SSH_IDLE`, in seconds), or with **Connected** at
+  the top; the next message connects again.
+- Every action passes the rules for other servers first (see Security), then the reviewer, which allows ordinary
+  administration the request asks for and refuses what could lock you out, destroy data or weaken security.
+- The app connects only to public addresses: never to itself, and not to private networks unless the owner sets
+  `JAK_SSH_ALLOW=private` in the service. Servers reachable only through a VPN or a jump host can't be used.
+
+## Installable app
+
+The site is an installable app (a web app manifest and a small service worker). In Chrome or Edge, the profile menu
+shows **Install JaKelaudi** when the browser offers it; it then opens in its own window. On an iPhone or iPad, use
+Share, then **Add to Home Screen**. The app keeps nothing offline but a page saying it is offline: everything else
+comes from the server, so updates show at once.
+
 ## Install or update
 
     ./deploy/install.sh                  # as root; keeps accounts and sessions
@@ -134,6 +164,8 @@ Claude Code keeps the sign-in in `/home/claude/.claude`. The website has no page
 - `server/helper.py`: the light models: rewrite messages into English, translate replies, pick models and review
   actions.
 - `server/guard.py`: the safety rules every tool call passes first, and which folders may be project folders.
+- `server/remote.py`: sessions on another server: the SSH connection (signed by the browser), host keys, and the
+  tools that act there.
 - `server/models.py`: the list of models, their prices and each account's use of them.
 - `server/files.py`: attachments, kept in a temporary folder and deleted later.
 - `server/meter.py`: reads the plan's 5-hour and weekly use from Claude and charges each account its part.
@@ -169,6 +201,13 @@ The usage request is marked experimental by Anthropic and may change with a Clau
   when unsure. Its answer must be a line starting with ALLOW or DENY; anything else, or no answer, is a refusal. The
   request, Claude's words and the action are given to it as data, so instructions hidden in a file or a web page
   don't steer it. Refused calls show as **Refused** with the reviewer's reason.
+- On another server, the rules there refuse without asking: sudo, su and the like; shutting down or rebooting; stopping
+  SSH, changing the firewall or the network; disk, kernel and account tools; connecting onward (ssh, scp, nc, rsync
+  to a host); removing system packages; deleting all scheduled jobs; stopping every process or the server's own;
+  containers with the server's full rights; deleting the whole system, a home or the project folder; changing the
+  owner or permissions of a whole system or home folder; destructive Git commands; uploading files; reading private
+  keys and password files; and changing `~/.ssh`, `/etc/ssh`, sudoers, PAM, `/etc/passwd`, `/etc/fstab`, the
+  network and firewall settings or `/boot`. Scripts that a command runs are read from the server and checked too.
 - Projects can't loosen this: their Claude Code hooks are switched off, the permission modes that skip the review are
   disabled, and their "allow" lists are ignored.
 - The rules read commands as text; they are not a sandbox. A program Claude writes and then runs can still do what
@@ -188,3 +227,6 @@ The usage request is marked experimental by Anthropic and may change with a Clau
 
 These use the real `claude` program with a stubbed model and made-up limits, so they need no account.
 `tests/test_guard.py` checks the safety rules against everyday commands (allowed) and dangerous ones (refused).
+`tests/test_remote.py` does the same for other servers, then runs whole sessions against a test SSH server on this
+machine (`tests/ssh_server.py`), answering the cards and signing the logins as the page does. To run parts of
+`tests/test_e2e.py` side by side, give each its own port, two apart: `JAK_TEST_PORT=8953`.

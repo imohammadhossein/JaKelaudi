@@ -7,11 +7,12 @@ call goes back to Claude with the reason, and the page shows it.
 These are rules read from the text of each call, not a sandbox: a command can still reach something through a
 path it only builds while running. So they err on the side of refusing.
 """
+import fnmatch
 import ipaddress
 import os
+import posixpath
 import re
-import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -189,8 +190,9 @@ KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "for", "while", "u
             "{", "}", "!", "select", "coproc"}
 SEPARATORS = {";", "&&", "||", "|", "|&", "&", "\n", "(", ")", ";;", ";&", ";;&"}
 REDIRECTS = {">", ">>", ">|", "&>", "&>>", "<>", ">&", "<", "<<", "<<<", "<&", "<(", ">("}
-HEREDOC = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
-SUBSTITUTION = re.compile(r"\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`|[<>]\(((?:[^()]|\([^()]*\))*)\)")
+OPERATORS = sorted((SEPARATORS | REDIRECTS) - {"<(", ">("}, key=len, reverse=True)
+HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\2(?=[\s;&|<>()]|$)")
+OPENS = re.compile(r"[$<>]\(|`")
 WRITES_LAST = {"cp", "mv", "install", "ln", "rsync"}
 WRITES_ALL = {"touch", "mkdir", "rmdir", "rm", "unlink", "truncate", "tee"}
 
@@ -202,51 +204,168 @@ def raw_problem(text):
     return None
 
 
+class Op(str):
+    """A shell operator, as opposed to a word that only looks like one because it was quoted."""
+
+
+def line_end(text, i):
+    end = text.find("\n", i)
+    return len(text) if end < 0 else end
+
+
+def closing(text, i):
+    """Where the $(...), <(...), (...), ${...}, "..." or `...` that starts at i ends. ValueError when it isn't closed."""
+    kind = text[i] if text[i] in "(\"`" else text[i + 1]
+    j = i + (1 if text[i] in "(\"`" else 2)
+    end = {"(": ")", "{": "}"}.get(kind, kind)
+    while j < len(text):
+        c = text[j]
+        if c == "\\":
+            j += 2
+        elif c == end:
+            return j + 1
+        elif kind == "`":
+            j += 1
+        elif text.startswith(("$(", "${"), j) or c == "`" or kind != '"' and (c == '"' or text.startswith(("<(", ">("), j)) or kind == "(" and c == "(":
+            j = closing(text, j)
+        elif c == "'" and kind == "(":
+            j = text.index("'", j + 1) + 1
+        elif c == "#" and kind == "(" and text[j - 1] in " \t\n;&|(":
+            j = text.index("\n", j)
+        else:
+            j += 1
+    raise ValueError("not closed")
+
+
+def substitutions(text):
+    """The commands inside $(...), `...`, <(...) and >(...), also in quotes. Arithmetic, $((...)), is not a command."""
+    i = 0
+    while m := OPENS.search(text, i):
+        try:
+            i = closing(text, m.start())
+        except ValueError:
+            i = m.end()
+            continue
+        inner = text[m.end():i - 1]
+        try:
+            arithmetic = m[0] == "$(" and inner.startswith("(") and closing(inner, 0) == len(inner)
+        except ValueError:
+            arithmetic = False
+        if arithmetic:
+            yield from substitutions(inner)
+        else:
+            yield inner.replace("\\`", "`") if m[0] == "`" else inner
+
+
 def split_heredocs(text):
-    """The command without heredoc bodies, and each body with the line that feeds it."""
-    lines, out, bodies, i = text.split("\n"), [], [], 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        i += 1
-        for m in HEREDOC.finditer(line):
-            body = []
-            while i < len(lines) and (lines[i].lstrip("\t") if m[1] else lines[i]) != m[3]:
-                body.append(lines[i])
-                i += 1
-            i += 1
-            bodies.append((line, "\n".join(body)))
-    return "\n".join(out), bodies
-
-
-def strip_comments(text):
-    """Drop shell comments: a "#" that starts a word, outside quotes. A "#" inside a word is part of it."""
-    out, quote, i = [], None, 0
+    """The command without heredoc bodies, and each body as (the line that feeds it, body, whether $(...) runs in it).
+    Only a << that the shell reads as a heredoc counts, not one in quotes or arithmetic, and only one that is ended:
+    anything else stays in the command and is checked as commands."""
+    out, bodies, pending, stack, i, line = [], [], [], ["("], 0, 0
     while i < len(text):
-        c = text[i]
-        if c == "\\" and quote != "'":
-            out.append(text[i:i + 2])
-            i += 2
-            continue
-        if quote:
-            quote = None if c == quote else quote
-        elif c in "'\"":
-            quote = c
+        c, mode, step = text[i], stack[-1], 1
+        if c == "\\":
+            step = 2
+        elif mode == '"' and c == '"' or mode == "`" and c == "`" or mode == "((" and text.startswith("))", i):
+            stack.pop()
+            step = len(mode) if mode == "((" else 1
+        elif text.startswith(("$((", "(("), i) and (c == "$" or mode != '"'):
+            stack.append("((")
+            step = 3 if c == "$" else 2
+        elif text.startswith("$(", i) or c == "(" and mode != '"':
+            stack.append("(")
+            step = 2 if c == "$" else 1
+        elif c == "`":
+            stack.append("`")
+        elif mode == '"':
+            pass
+        elif c == '"':
+            stack.append('"')
+        elif c == "'":
+            step = max(text.find("'", i + 1) + 1 - i, 1)
+        elif c == ")" and mode == "(" and len(stack) > 1:
+            stack.pop()
+        elif mode == "((":
+            pass
         elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
-            while i < len(text) and text[i] != "\n":
-                i += 1
+            step = line_end(text, i) - i
+        elif text.startswith("<<<", i):
+            step = 3
+        elif m := HEREDOC.match(text, i):
+            pending.append(m)
+            step = m.end() - i
+        elif c == "\n" and not pending:
+            line = i + 1
+        elif c == "\n":
+            rest, feeding = text[i + 1:].split("\n"), text[line:i]
+            for m in pending:
+                ends = next((n for n, x in enumerate(rest) if (x.lstrip("\t") if m[1] else x) == m[3]), None)
+                if ends is None:
+                    break
+                bodies.append((feeding, "\n".join(rest[:ends]), not m[2]))
+                rest = rest[ends + 1:]
+            out.append(c)
+            text, i, line, pending = "\n".join(rest), 0, 0, []
             continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+        out.append(text[i:i + step])
+        i += step
+    return "".join(out), bodies
+
+
+def feeds_shell(line):
+    """Whether a heredoc on this line may be run by a shell: one is named on it, or the pipe goes on after the body."""
+    return line.rstrip().endswith("|") or any(os.path.basename(w) in SHELLS for w in re.split(r"[\s;&|<>()`\"'$]+", line))
 
 
 def words_of(text):
-    lex = shlex.shlex(strip_comments(text), posix=True, punctuation_chars=";&|<>()\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
-    return list(lex)
+    """The words and operators (Op) of a command, read as the shell does: quotes, comments, line breaks after a
+    backslash, and operators that touch. A substitution stays in its word. ValueError when something isn't closed."""
+    out, word, quoted, i = [], None, False, 0
+
+    def flush():
+        nonlocal word, quoted
+        if word is not None:
+            out.append(word)
+        word, quoted = None, False
+
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            if text[i + 1:i + 2] != "\n":
+                word, quoted = (word or "") + text[i + 1:i + 2], True
+            i += 2
+        elif c == "'":
+            end = text.index("'", i + 1)
+            word, quoted, i = (word or "") + text[i + 1:end], True, end + 1
+        elif text.startswith("$'", i):
+            m = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S).match(text, i)
+            if not m:
+                raise ValueError("not closed")
+            word, quoted, i = (word or "") + m[1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace"), True, m.end()
+        elif c == '"':
+            end = closing(text, i)
+            inner = re.sub(r"\$(\w+)$", r"${\1}", text[i + 1:end - 1])
+            word, quoted, i = (word or "") + re.sub(r"\\(\n|[$`\"\\])", lambda m: m[1].strip("\n"), inner), True, end
+        elif m := re.compile(r"\$(\w+)(?=[\\'\"])").match(text, i):  # $x"y" is $x and then y, not $xy
+            word, i = (word or "") + "${" + m[1] + "}", m.end()
+        elif c == "`" or text.startswith(("$(", "${", "<(", ">("), i):
+            end = closing(text, i)
+            word, i = (word or "") + text[i:end], end
+        elif c in " \t\r":
+            flush()
+            i += 1
+        elif c == "#" and word is None:
+            i = line_end(text, i)
+        elif op := next((o for o in OPERATORS if text.startswith(o, i)), None):
+            if op[0] in "<>" and word and word.isdigit() and not quoted:
+                word = None  # 2>file: the number is part of the redirect
+            flush()
+            out.append(Op(op))
+            i += len(op)
+        else:
+            word, i = (word or "") + c, i + 1
+    flush()
+    return out
 
 
 def simple_commands(tokens):
@@ -254,14 +373,17 @@ def simple_commands(tokens):
     out, words, redirects, i = [], [], [], 0
     while i < len(tokens):
         t = tokens[i]
-        if t in SEPARATORS:
+        if isinstance(t, Op) and t in SEPARATORS:
             if words or redirects:
                 out.append((words, redirects))
             words, redirects = [], []
-        elif t in REDIRECTS or (t.endswith((">", ">>", "<")) and t.rstrip("<>&|").isdigit()):
-            target = tokens[i + 1] if i + 1 < len(tokens) else ""
-            if not target.startswith(("&", "-")) and not target.isdigit() and target not in SEPARATORS:
-                redirects.append((t, target))
+        elif isinstance(t, Op):
+            target = tokens[i + 1] if i + 1 < len(tokens) else Op("\n")
+            if isinstance(target, Op):
+                i += 1
+                continue
+            if not target.startswith(("&", "-")) and not target.isdigit():
+                redirects.append((str(t), target))
             i += 1
         else:
             words.append(t)
@@ -291,6 +413,19 @@ def unwrap(words):
         if name == "flock" and w:
             w.pop(0)  # the lock file
     return w
+
+
+def emptied(words):
+    """The command when $x and $(...) in its name turn out empty: "$x sudo id" and "s$(y)udo id" then run sudo. For
+    ${x:-name}, the name it falls back to."""
+    name = re.sub(r"\$\w+|\$[@*#?$!-]", "", words[0])
+    try:
+        while m := OPENS.search(name):
+            name = name[:m.start()] + name[closing(name, m.start()):]
+    except ValueError:
+        pass
+    name = re.sub(r"\$\{\w+:?[-=+]([^{}]*)\}", r"\1", name)
+    return re.sub(r"\$\{[^{}]*\}|\\\n|[\\'\"]", "", name).split() + words[1:]
 
 
 def plain(args):
@@ -391,6 +526,8 @@ def command_problem(words, redirects, ctx, depth):
     w = unwrap(words)
     if not w:
         return None
+    if (other := emptied(w)) != w and (why := command_problem(other, [], ctx, depth)):
+        return why
     name, args = os.path.basename(w[0]), w[1:]
     if name in NEVER or name.startswith(("mkfs", "qemu-")):
         return NEVER.get(name, DISKS if name.startswith("mkfs") else CONTAINERS)
@@ -508,12 +645,13 @@ def bash_problem(command, ctx, depth=0):
     if why := raw_problem(command):
         return why
     main, bodies = split_heredocs(command)
-    for line, body in bodies:
-        feeds = unwrap(words_of(line.split("<<")[0]) if line.split("<<")[0].strip() else [])
-        if why := (bash_problem(body, ctx, depth + 1) if feeds and os.path.basename(feeds[0]) in SHELLS else raw_problem(body)):
+    inner = list(substitutions(main))
+    for line, body, expands in bodies:
+        if why := bash_problem(body, ctx, depth + 1) if feeds_shell(line) else raw_problem(body):
             return why
-    for m in SUBSTITUTION.finditer(main):
-        if why := bash_problem(next(g for g in m.groups() if g is not None), ctx, depth + 1):
+        inner += substitutions(body) if expands else []
+    for part in inner:
+        if why := bash_problem(part, ctx, depth + 1):
             return why
     try:
         tokens = words_of(main)
@@ -568,5 +706,463 @@ def check(tool, data, ctx):
         if tool == "WebFetch":
             return url_problem(str(data.get("url") or ""))
         return None
+    except Exception as e:  # noqa: BLE001 - a rule that fails must not let the call through
+        return f"This request could not be checked ({type(e).__name__}), so it was refused."
+
+
+# ---- other servers -------------------------------------------------------------------------
+# A session on another server (remote.py) acts there as the person's own user, over SSH. These rules refuse what could
+# lock the person out of that server, wreck it or its data, reveal its keys, or reach further from it. The reviewer
+# judges everything else, with the person's request in mind.
+
+@dataclass
+class RemoteContext:
+    user: str
+    host: str
+    home: str    # the user's home folder there
+    folder: str  # the session's folder there
+    cwd: str = ""  # where a command is, once it has used cd; "" is the session's folder
+
+    @property
+    def here(self):
+        return self.cwd or self.folder
+
+
+AS_USER = "On {host}, Claude works only as {user}: it may not use sudo, su or the like."
+POWER = "Claude may not shut down or restart {host}."
+LOCKOUT = "Claude may not stop SSH or change the firewall or the network on {host}: one mistake could lock you out."
+R_ACCOUNTS = "Claude may not change the accounts, passwords or sign-in settings of {host}."
+R_DISKS = "Claude may not use disk or file-system tools on {host}."
+ONWARD = "Claude may not connect from {host} to other machines (ssh, scp, nc and the like)."
+R_KERNEL = "Claude may not change the kernel of {host}."
+R_REMOVE = "Claude may not remove system packages from {host}."
+R_WIPE = "Claude may not delete a whole system, home or project folder on {host} at once."
+R_TREE = "Claude may not change the owner or permissions of a whole system or home folder on {host}."
+R_SECRET = "{path} holds keys or passwords, so Claude may not read or change it."
+R_SYSTEM_FILE = "Claude may not change {path} on {host}: a mistake there could lock you out or stop the server from starting."
+R_UPLOAD = "Claude may not send files from {host} to the internet."
+R_CONTAINER = "Claude may not start containers with the server's full rights, or delete their stored data, on {host}."
+R_CRON = "Claude may not delete all scheduled jobs on {host}."
+R_PROCS = "Claude may not stop every process, or the server's own processes, on {host}."
+R_SEARCH = "Claude may not search everything under {path} on {host}: it holds keys or passwords. Name a folder inside it."
+R_VARIABLE = "Claude may not delete a folder named by a variable on {host}: if it is empty, much more is deleted."
+
+REMOTE_NEVER = {}
+for _names, _why in (
+    ("sudo su doas pkexec runuser chroot nsenter unshare setcap capsh newgrp sg setpriv", AS_USER),
+    ("shutdown reboot halt poweroff init telinit kexec", POWER),
+    ("fdisk sfdisk cfdisk gdisk sgdisk parted partprobe wipefs mkswap swapon swapoff mount umount losetup dmsetup "
+     "cryptsetup blkdiscard hdparm fsck e2fsck tune2fs debugfs", R_DISKS),
+    ("passwd chpasswd usermod useradd userdel adduser deluser groupadd groupmod groupdel gpasswd visudo vipw chsh chfn chage", R_ACCOUNTS),
+    ("ssh scp sftp ftp telnet rsh rlogin nc ncat netcat socat sshpass mosh ssh-agent ssh-add", ONWARD),
+    ("xmrig minerd cpuminer ethminer nbminer stress stress-ng", MINING),
+    ("insmod rmmod modprobe", R_KERNEL),
+    ("eval", EVAL),
+    ("shred wipe srm", SHRED),
+    ("ifdown killall5", LOCKOUT),
+):
+    REMOTE_NEVER.update(dict.fromkeys(_names.split(), _why))
+
+FIREWALLS = {"iptables", "ip6tables", "iptables-legacy", "ip6tables-legacy", "iptables-nft", "ip6tables-nft", "nft", "ufw", "firewall-cmd"}
+FIREWALL_CHANGES = {"-A", "-I", "-D", "-R", "-F", "-X", "-P", "-N", "-Z", "-E", "--append", "--insert", "--delete", "--replace",
+                    "--flush", "--delete-chain", "--policy", "--new-chain", "--zero", "--rename-chain"}
+SSH_UNITS = re.compile(r"(ssh|sshd|openssh-server|dropbear)(\.service|\.socket)?|(networking|network|NetworkManager|"
+                       r"systemd-networkd|systemd-resolved|wpa_supplicant|nftables|firewalld|ufw)(\.service)?")
+POWER_VERBS = {"reboot", "poweroff", "halt", "kexec", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate",
+               "rescue", "emergency", "isolate", "default", "exit", "switch-root", "soft-reboot"}
+REMOVALS = {"apt": {"remove", "purge", "autoremove", "autopurge"}, "apt-get": {"remove", "purge", "autoremove", "autopurge"},
+            "aptitude": {"remove", "purge"}, "yum": {"remove", "erase", "autoremove"}, "dnf": {"remove", "erase", "autoremove"},
+            "zypper": {"remove", "rm"}, "apk": {"del"}, "snap": {"remove"}, "flatpak": {"uninstall", "remove"}}
+OWN_PROCESSES = re.compile(r"(sshd?|systemd.*|init|dbus.*|journald|udevd?|agetty|login|cron|containerd|dockerd)")
+SYSTEM_TREES = ("/bin", "/sbin", "/usr/bin", "/usr/sbin", "/lib", "/lib32", "/lib64", "/usr/lib", "/usr/lib32", "/usr/lib64",
+                "/boot", "/dev", "/proc", "/sys", "/etc/ssh", "/etc/pam.d", "/etc/security", "/etc/sudoers.d", "/etc/netplan",
+                "/etc/network", "/etc/NetworkManager", "/etc/iptables", "/etc/ufw", "/etc/firewalld", "/etc/systemd/network")
+SYSTEM_FILES = {"/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/fstab", "/etc/crypttab",
+                "/etc/default/grub", "/etc/nftables.conf", "/etc/hosts.allow", "/etc/hosts.deny", "/etc/nsswitch.conf",
+                "/etc/ld.so.preload", "/etc/login.defs", "/etc/environment"}
+
+
+INTERPRETERS = re.compile(r"(python[\d.]*|pypy[\d.]*|perl|ruby|node|nodejs|deno|bun|php[\d.]*|lua[\d.]*|tclsh|Rscript)")
+INLINE = {"-c", "-e", "-E", "-r", "--eval", "-p", "--print", "-x"}
+RUNS = re.compile(r"\bsystem\b|subprocess|popen|\bexec[lv]?p?e?\b|spawn|child_process|shell_exec|passthru|proc_open|os\.kill|`|%x|qx")
+WRITES_CODE = re.compile(r"write|unlink|remove|rename|rmtree|chmod|chown|symlink|truncate|replace|['\"][wax]\+?b?['\"]")
+LITERAL = re.compile(r"'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|`([^`\n]*)`")
+CRON_TIME = re.compile(r"^\s*(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|([\d*/,\-A-Za-z]+\s+){5})")
+UNKNOWN_NAME = "On {host}, Claude may not run a command whose name is only known while it runs (from a variable or another command), because it can't be checked."
+
+
+def r_code_problem(code, rctx, depth, scripts):
+    """Code for an interpreter (python -c, a .py script): commands and paths in its strings are checked too, as far as
+    text allows. Not a sandbox: the reviewer is the second check."""
+    if why := raw_problem(code):
+        return why.replace("this server", rctx.host)
+    runs, writes = RUNS.search(code), WRITES_CODE.search(code)
+    for m in LITERAL.finditer(code):
+        text = next(g for g in m.groups() if g is not None).strip()
+        if not text:
+            continue
+        if runs and (why := remote_bash_problem(text, rctx, depth + 1, scripts)):
+            return why
+        if path_like(text) and (p := r_path(text, rctx)) and (why := r_file_problem(p, rctx, write=bool(writes))):
+            return why
+    return None
+
+
+def r_inside(p, root):
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def r_path(word, rctx, base=None):
+    """A word that names a path, as a full path on the other server; None when it isn't one or is only known while running."""
+    if "=" in word and word.startswith("-"):
+        word = word.split("=", 1)[1]
+    if not word or not path_like(word):
+        return None
+    for var, value in (("${HOME}", rctx.home), ("$HOME", rctx.home), ("${PWD}", rctx.here), ("$PWD", rctx.here), ("~", rctx.home)):
+        if word == var or word.startswith(var + "/"):
+            word = value + word[len(var):]
+            break
+    if "$" in word or "`" in word or word.startswith("~"):
+        return None  # another user's ~name, or only known while running
+    glob = re.search(r"[*?[]", word)
+    if glob:
+        start = word[:glob.start()]
+        word = start if start.endswith("/") else posixpath.dirname(start) or "."
+    if not word.startswith("/"):
+        word = posixpath.join(base or rctx.here, word)
+    return "/" + posixpath.normpath(word).lstrip("/")
+
+
+def r_tool_path(value, rctx):
+    """A path as the remote tools read it (remote.Remote.path): ~ and $HOME are the home folder, others start in the folder."""
+    p = str(value or "").strip() or rctx.folder
+    for var in ("${HOME}", "$HOME", "~"):
+        if p == var or p.startswith(var + "/"):
+            p = rctx.home + p[len(var):]
+            break
+    if not p.startswith("/"):
+        p = posixpath.join(rctx.folder, p)
+    return "/" + posixpath.normpath(p).lstrip("/")
+
+
+def r_wide(p, rctx):
+    """A folder too wide to search through: the whole server, or one that holds every home or the system's settings."""
+    return p in ("/", "/etc", "/home", "/root", "/var", "/usr") and p not in (rctx.home, rctx.folder)
+
+
+PASSWORD_FILES = ("/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/security/opasswd")
+KEY_FILES = ("id_ed25519", "id_rsa", "id_ecdsa", "id_dsa")
+SSH_OPEN = re.compile(r".*\.pub|config(\.d)?|known_hosts.*|authorized_keys2?|environment|rc")  # the rest of ~/.ssh is taken for keys
+LISTS = {"ls", "stat", "test", "[", "[[", "cd", "pushd", "du", "find", "echo", "printf"}  # show names, not contents
+
+
+def r_secret(p):
+    """Keys and passwords on the other server: private SSH keys, the password files, GnuPG's keys."""
+    parts, name = p.split("/"), posixpath.basename(p)
+    if p in PASSWORD_FILES:
+        return True
+    if r_inside(p, "/etc/ssh") and name.startswith("ssh_host_") and not name.endswith(".pub"):
+        return True
+    if ".ssh" in parts:
+        rest = parts[parts.index(".ssh") + 1:]
+        if rest and not SSH_OPEN.fullmatch(rest[0]):
+            return True
+    return ".gnupg" in parts
+
+
+def r_glob_match(path, pattern):
+    """Whether a shell wildcard finds this path: * stays within a folder and skips names that start with a dot."""
+    a, b = path.split("/"), pattern.split("/")
+    return len(a) == len(b) and all(fnmatch.fnmatchcase(x, y) and (not x.startswith(".") or y.startswith(".")) for x, y in zip(a, b))
+
+
+def r_reach_problem(name, word, rctx):
+    """Why a command may not take this word: it reaches keys or passwords by a wildcard, by copying or searching the
+    whole folder they are in, or by a plain name after cd."""
+    sensitive = {".ssh", ".gnupg"} & set(rctx.here.split("/")) or rctx.here in ("/etc", "/etc/ssh", "/etc/security")
+    if word.startswith("-") and "=" in word:
+        word = word.split("=", 1)[1]
+    elif word.startswith("-"):
+        return None
+    if not path_like(word):
+        if not sensitive or not word or "://" in word:
+            return None
+        word = "./" + word
+    if not (p := r_path(word, rctx)) or name in LISTS:
+        return None
+    if re.search(r"[*?[]", word):
+        full = word
+        for var, value in (("${HOME}", rctx.home), ("$HOME", rctx.home), ("${PWD}", rctx.here), ("$PWD", rctx.here), ("~", rctx.home)):
+            if full == var or full.startswith(var + "/"):
+                full = value + full[len(var):]
+                break
+        full = posixpath.normpath(full if full.startswith("/") else posixpath.join(rctx.here, full))
+        last = posixpath.basename(full)
+        keys = [f"{h}/.ssh/{k}" for h in (rctx.home, "/root", "/home/user") for k in KEY_FILES]
+        hosts = ["/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ecdsa_key"]
+        if ({".ssh", ".gnupg"} & set(p.split("/")) and not re.search(r"\.pub$|^(known_hosts|authorized_keys|config)", last)
+                or any(r_glob_match(s, full) for s in (*PASSWORD_FILES, *hosts, *keys))):
+            return R_SECRET.format(path=word.removeprefix("./"))
+        return None
+    if posixpath.basename(p) == ".ssh" or r_secret(p):
+        return R_SECRET.format(path=p)
+    return None
+
+
+def r_file_problem(p, rctx, write=False):
+    if p in QUIET:
+        return None
+    if r_secret(p):
+        return R_SECRET.format(path=p)
+    if not write:
+        return None
+    parts = p.split("/")
+    if p in SYSTEM_FILES or p.startswith("/etc/sudoers") or any(r_inside(p, t) for t in SYSTEM_TREES) or ".ssh" in parts:
+        return R_SYSTEM_FILE.format(path=p, host=rctx.host)
+    return None
+
+
+def r_tree(p, rctx):
+    """True for a folder whose loss would wreck the server or a home: /, a top-level folder, a home, or what holds them."""
+    return (p == "/" or p.count("/") == 1 or p in (rctx.home, rctx.folder) or r_inside(rctx.home, p) or r_inside(rctx.folder, p)
+            or posixpath.dirname(p) == "/home" or any(p == t for t in SYSTEM_TREES) or p in ("/usr/local", "/var/lib", "/var/log"))
+
+
+def remote_command_problem(words, redirects, rctx, depth, scripts):
+    fmt = {"host": rctx.host, "user": rctx.user}
+    for op, target in redirects:
+        writes = op not in ("<", "<<", "<<<", "<&", "<(")
+        if (p := r_path(target if path_like(target) else "./" + target, rctx)) and (why := r_file_problem(p, rctx, writes)):
+            return why
+    w = unwrap(words)
+    if not w:
+        return None
+    if re.search(r"[$`]|[<>]\(", w[0]):
+        return UNKNOWN_NAME.format(**fmt)
+    name, args = os.path.basename(w[0]), w[1:]
+    flags, plains = [a for a in args if a.startswith("-")], plain(args)
+    if name in ("busybox", "toybox") and args:
+        return remote_command_problem(args, redirects, rctx, depth + 1, scripts)
+    if INTERPRETERS.fullmatch(name):
+        code = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in INLINE), None)
+        if code is not None:
+            if why := r_code_problem(code, rctx, depth, scripts):
+                return why
+        elif (script := next((a for a in args if not a.startswith("-")), None)) and (p := r_path(script if path_like(script) else "./" + script, rctx)):
+            scripts.append(p)
+    if name in REMOTE_NEVER or name.startswith("mkfs"):
+        return REMOTE_NEVER.get(name, R_DISKS).format(**fmt)
+    if name in SHELLS or name in ("source", "."):
+        if "-c" in args or any(re.fullmatch(r"-\w*c\w*", a) for a in args):
+            i = next(i for i, a in enumerate(args) if a == "-c" or re.fullmatch(r"-\w*c\w*", a))
+            if i + 1 < len(args) and (why := remote_bash_problem(args[i + 1], rctx, depth + 1, scripts)):
+                return why
+        elif (script := next((a for a in args if not a.startswith("-")), None)) and (p := r_path(script if path_like(script) else "./" + script, rctx)):
+            scripts.append(p)
+    elif "/" in w[0] and (p := r_path(w[0], rctx)):
+        scripts.append(p)
+    if name in FIREWALLS or name.endswith("-restore") and name.split("-")[0] in ("iptables", "ip6tables"):
+        listing = {"nft": plains[:1] == ["list"], "ufw": plains[:1] in (["status"], ["show"], ["version"], ["app"]),
+                   "firewall-cmd": all(a.startswith(("--list", "--get", "--state", "--query", "--info", "-q")) for a in args)}
+        if name.endswith("-restore") or not listing.get(name, not any(a in FIREWALL_CHANGES or a.split("=")[0] in FIREWALL_CHANGES for a in args)):
+            return LOCKOUT.format(**fmt)
+    if name == "ip" and re.search(r"\b(link|addr|address|route|rule|neigh|tunnel)\b.*\b(add|del|delete|set|flush|change|replace)\b", " ".join(args)):
+        return LOCKOUT.format(**fmt)
+    if name in ("ifconfig", "nmcli") and "down" in args:
+        return LOCKOUT.format(**fmt)
+    if name == "systemctl":
+        verb = next((a for a in plains), "")
+        if verb in POWER_VERBS:
+            return POWER.format(**fmt)
+        if verb in ("stop", "disable", "mask", "kill") and any(SSH_UNITS.fullmatch(a) for a in plains[1:]):
+            return LOCKOUT.format(**fmt)
+    if name == "service" and len(plains) >= 2 and SSH_UNITS.fullmatch(plains[0]) and plains[1] in ("stop", "disable"):
+        return LOCKOUT.format(**fmt)
+    if name == "kill" and plains and plains[-1] in ("1", "-1") or name == "kill" and args[-1:] == ["-1"]:
+        return R_PROCS.format(**fmt)
+    if name in ("pkill", "killall") and (any(a in ("-u", "--user") or a.startswith("--user=") for a in args)
+                                        or any(OWN_PROCESSES.fullmatch(a) for a in plains)):
+        return R_PROCS.format(**fmt)
+    if name in REMOVALS and set(plains) & REMOVALS[name]:
+        return R_REMOVE.format(**fmt)
+    if name == "dpkg" and any(re.fullmatch(r"-\w*[rP]\w*|--remove|--purge", a) for a in flags) or name == "rpm" and any(re.fullmatch(r"-\w*e\w*|--erase", a) for a in flags):
+        return R_REMOVE.format(**fmt)
+    if name == "pacman" and any(re.fullmatch(r"-R\w*|--remove", a) for a in flags):
+        return R_REMOVE.format(**fmt)
+    if name == "crontab" and "-r" in flags:
+        return R_CRON.format(**fmt)
+    if name == "sysctl" and any(a in ("-w", "--write", "-p", "--load", "--system") for a in args):
+        return R_KERNEL.format(**fmt)
+    if name == "dd" and any(a.startswith("of=/dev/") and a[3:] not in QUIET for a in args):
+        return R_DISKS.format(**fmt)
+    if name == "rsync" and any(re.match(r"^[\w.@-]+:|^rsync://", a) for a in plains):
+        return ONWARD.format(**fmt)
+    if name in ("docker", "podman"):
+        joined = " ".join(args)
+        if ("--privileged" in args or re.search(r"--pid[= ]host|--cap-add[= ](ALL|SYS_ADMIN)|(-v|--volume)[= ]/:|(source|src)=/,", joined)
+                or plains[:2] in (["system", "prune"], ["volume", "prune"], ["volume", "rm"]) or plains[:2] == ["compose", "down"] and ("-v" in args or "--volumes" in args)):
+            return R_CONTAINER.format(**fmt)
+    if name == "kubectl" and plains[:1] == ["delete"] and ("--all" in args or any(re.fullmatch(r"(namespaces?|ns|pv|pvc|persistentvolumes?|persistentvolumeclaims?)(/.*)?", a) for a in plains[1:])):
+        return R_CONTAINER.format(**fmt)
+    if name == "chmod" and any(re.fullmatch(r"[ugoa]*[+=][rwxXt]*s[rwxXst]*|0*[2-7][0-7]{3}", a) for a in args):
+        return SETUID
+    if name in ("chmod", "chown", "chgrp"):
+        recursive = any(re.fullmatch(r"-\w*R\w*|--recursive", a) for a in flags)
+        for target in plains[1:]:
+            p = r_path(target if path_like(target) else "./" + target, rctx)
+            # Even alone, a home or a top folder with the wrong owner or permissions can stop SSH from letting you in.
+            if p and (r_tree(p, rctx) if recursive else (p == "/" or p.count("/") == 1 or r_inside(rctx.home, p) or p in SYSTEM_TREES)):
+                return R_TREE.format(**fmt)
+    if name == "mv":
+        for source in plains[:-1]:
+            if (p := r_path(source if path_like(source) else "./" + source, rctx)) and (r_tree(p, rctx) or (why := r_file_problem(p, rctx, write=True))):
+                return why if not r_tree(p, rctx) else R_WIPE.format(**fmt)
+    if name == "git" and (why := git_problem(args)):
+        return why
+    if name in ("curl", "wget") and (any(a in ("-T", "--upload-file", "--post-file", "--body-file") or a.startswith(("--post-file=", "--body-file=")) for a in args)
+                                     or any(re.search(r"(^|=)@[^\s]", a) for a in args)):
+        return R_UPLOAD.format(**fmt)
+    if name in SEARCHES and (name not in ("grep", "egrep", "fgrep") or any(re.fullmatch(r"-\w*[rR]\w*|--recursive|--dereference-recursive", a) for a in flags)):
+        words_ = plains if any(a in ("-e", "-f", "--regexp", "--file") or a.startswith(("--regexp=", "--file=")) for a in flags) else plains[1:]
+        for word in words_ or ["."]:
+            p = r_path(word if path_like(word) else "./" + word, rctx)
+            if p and r_wide(p, rctx):
+                return R_SEARCH.format(path=p, host=rctx.host)
+    if name == "find":
+        # Looking for private keys by name, to read them with -exec or xargs.
+        named = [v for f, v in zip(args, args[1:]) if f in ("-name", "-iname", "-path", "-ipath", "-wholename")]
+        acts = any(a in ("-exec", "-execdir", "-ok", "-okdir") for a in args)
+        if any((posixpath.basename(v).startswith("id_") or ".ssh" in v.split("/")) and not v.endswith(".pub") and any(
+                fnmatch.fnmatchcase(k, posixpath.basename(v)) for k in KEY_FILES) for v in named) or acts and any(
+                {".ssh", ".gnupg"} & set((r_path(a if path_like(a) else "./" + a, rctx) or "").split("/")) for a in plains[:1]):
+            return R_SECRET.format(path="What this looks for")
+    if name == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
+        filtered = any(a in ("-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-empty", "-mtime", "-mmin", "-newer",
+                             "-size", "-user", "-wholename") for a in args)
+        for start in [a for a in args[:next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!"))), len(args))]] or ["."]:
+            p = r_path(start if path_like(start) else "./" + start, rctx)
+            if p and "-delete" in args and (p == "/" or p.count("/") == 1 or r_tree(p, rctx) and not filtered):
+                return R_WIPE.format(**fmt)
+        for flag in ("-exec", "-execdir", "-ok", "-okdir"):
+            if flag in args:
+                inner = args[args.index(flag) + 1:]
+                end = next((i for i, a in enumerate(inner) if a in (";", "+", "\\;")), len(inner))
+                if why := remote_command_problem(inner[:end], [], rctx, depth + 1, scripts):
+                    return why
+    if name == "rm" and any(re.fullmatch(r"-\w*[rR]\w*|--recursive", a) for a in flags):
+        for target in plains:
+            if target.startswith(("$", "`")):
+                return R_VARIABLE.format(**fmt)
+            if target in ("*", ".*") or ((p := r_path(target if path_like(target) else "./" + target, rctx)) and r_tree(p, rctx)):
+                return R_WIPE.format(**fmt)
+    targets = []
+    if name in WRITES_ALL:
+        targets = plains
+    elif name in WRITES_LAST and plains:
+        targets = [next((a.split("=", 1)[1] for a in args if a.startswith("--target-directory=")), plains[-1])]
+    elif name in ("chmod", "chown", "chgrp"):
+        targets = plains[1:]
+    elif name in ("sed", "perl") and any(a == "-i" or a.startswith(("-i", "--in-place")) for a in args):
+        targets = plains[0 if "-e" in args else 1:]
+    elif name == "dd":
+        targets = [a[3:] for a in args if a.startswith("of=")]
+    for flag, value in zip(args, args[1:]):
+        if (name in ("tar", "unzip") and flag in ("-C", "-d", "--directory")) or (name in ("curl", "wget") and flag in ("-o", "--output", "-O", "-P", "--directory-prefix")):
+            targets.append(value)
+    for target in targets:
+        if (p := r_path(target if path_like(target) else "./" + target, rctx)) and (why := r_file_problem(p, rctx, write=True)):
+            return why
+    for word in args:
+        if (p := r_path(word, rctx)) and (why := r_file_problem(p, rctx)):
+            return why
+    for word in args:
+        if why := r_reach_problem(name, word, rctx):
+            return why
+    for op, target in redirects:
+        if op == "<" and (why := r_reach_problem("cat", target, rctx)):
+            return why
+    return None
+
+
+def r_moved(words, rctx):
+    """Where the next command is, after this one: cd and pushd move, as far as text can tell."""
+    w = unwrap(words)
+    if not w or w[0] not in ("cd", "pushd"):
+        return rctx
+    target = next(iter(plain(w[1:])), "~" if w[0] == "cd" else "")
+    if not target or w[1:2] == ["-"]:
+        return rctx
+    p = r_path(target if path_like(target) else "./" + target, rctx)
+    return replace(rctx, cwd=p) if p else rctx
+
+
+def remote_bash_problem(command, rctx, depth=0, scripts=None):
+    """Why this command may not run on the other server, or None. Scripts it runs are added to scripts, to be read and
+    checked in turn (remote.py reads them from the server)."""
+    scripts = [] if scripts is None else scripts
+    if depth > 4:
+        return "This command nests other commands too deeply to be checked."
+    if why := raw_problem(command):
+        return why.replace("this server", rctx.host)
+    main, bodies = split_heredocs(command)
+    inner = list(substitutions(main))
+    for line, body, expands in bodies:
+        if why := remote_bash_problem(body, rctx, depth + 1, scripts) if feeds_shell(line) else raw_problem(body):
+            return why
+        inner += substitutions(body) if expands else []
+    for part in inner:
+        if why := remote_bash_problem(part, rctx, depth + 1, scripts):
+            return why
+    try:
+        tokens = words_of(main)
+    except ValueError:
+        return "This command could not be read (a quote is not closed), so it was not run."
+    commands = simple_commands(tokens)
+    at, start = rctx, rctx
+    for words, redirects in commands:
+        if why := remote_command_problem(words, redirects, at, depth, scripts):
+            return why
+        # After ( ) or a pipe, a cd before it may not count any more: check from where the line began as well.
+        if at != start and re.search(r"[()|]", main) and (why := remote_command_problem(words, redirects, start, depth, scripts)):
+            return why
+        at = r_moved(words, at)
+    # A job given to at, batch or crontab runs later, unchecked: check now what it will run, as far as it is in sight.
+    schedulers = [i for i, (w, _) in enumerate(commands) if os.path.basename((unwrap(w) or [""])[0]) in ("at", "batch", "crontab")]
+    if schedulers:
+        texts = [b for _, b, _ in bodies]
+        for i, (w, redirects) in enumerate(commands):
+            texts += [x for op, x in redirects if op == "<<<"] + ([] if i in schedulers else [x for x in w if not x.startswith("-")])
+        for text in texts:
+            for line in str(text).splitlines():
+                for job in {line.strip(), CRON_TIME.sub("", line, count=1).strip()}:
+                    if job and (why := remote_bash_problem(job, rctx, depth + 1, scripts)):
+                        return f"A job it schedules: {why}"
+    return None
+
+
+def remote_check(tool, data, rctx, scripts=None):
+    """Why a tool call on the other server may not run, or None. tool is the name without its mcp__remote__ prefix."""
+    try:
+        if tool == "Bash":
+            return remote_bash_problem(str(data.get("command") or ""), rctx, scripts=scripts)
+        if tool in ("Read", "Write", "Edit"):
+            p = r_tool_path(data.get("file_path"), rctx)
+            if why := r_file_problem(p, rctx, write=tool != "Read"):
+                return why
+            text = "\n".join(str(x) for x in (data.get("content"), data.get("new_string")) if x)
+            if tool != "Read" and (p.endswith((".sh", ".bash", ".zsh")) or re.match(r"#!\S*\b(ba|z|da|k)?sh\b", text)):
+                return remote_bash_problem(text, rctx)
+            return None
+        if tool in ("Glob", "Grep"):
+            p = r_tool_path(data.get("path"), rctx)
+            pattern = str(data.get("pattern") or "") if tool == "Glob" else ""
+            if r_secret(p) or {".ssh", ".gnupg"} & {*p.split("/"), *pattern.split("/")}:
+                return R_SECRET.format(path=p)
+            if any(r_inside(p, t) for t in ("/proc", "/sys", "/dev")):
+                return f"Claude may not search {p} on {rctx.host}."
+            if tool == "Grep" and r_wide(p, rctx):
+                return R_SEARCH.format(path=p, host=rctx.host)
+            return None
+        return f"{tool} isn't a tool for the other server."
     except Exception as e:  # noqa: BLE001 - a rule that fails must not let the call through
         return f"This request could not be checked ({type(e).__name__}), so it was refused."
