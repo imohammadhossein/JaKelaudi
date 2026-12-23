@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from server import helper
+from server import helper, tools
 from server.helper import read_choice, read_verdict, untranslated
 
 KNOWN = dict.fromkeys(("haiku", "sonnet", "opus", "fable"))
@@ -92,3 +92,21 @@ def test_attachments_are_temporary(monkeypatch):
     with pytest.raises(files.TooLarge):
         asyncio.run(upload("big.txt"))
     assert {p.name for p in files.WAITING.iterdir()} == {Path(rows["fresh.txt"]["path"]).parent.name}
+
+
+def test_tools_offered_and_refused():
+    assert "Bash" in tools.names("code") and "Bash" not in tools.names("code", ["commands"]) and "Bash" not in tools.names("chat")
+    assert tools.refused("Bash", "code") is None and "switched off" in tools.refused("Bash", "code", ["commands"])
+    assert "switched off" in tools.refused("Agent", "code", ["agents"])  # another name for the same tool
+    for name in ("Monitor", "CronCreate", "SendMessage", "Workflow", "EnterWorktree", ""):
+        assert "isn't available" in tools.refused(name, "code"), name
+    assert tools.refused("Write", "chat") and tools.refused("mcp__docs__search", "code") is None
+    assert tools.clean("code", ["files", "search", "nope"]) == ["search"]
+
+
+def test_commands_shown_and_hidden():
+    listed = [{"name": "compact", "builtin": True}, {"name": "config", "builtin": True, "aliases": ["settings"]},
+              {"name": "ship", "description": "Our own"}, {"name": "deploy:web"}]
+    assert [c["name"] for c in tools.commands("code", listed)] == ["compact", "ship", "deploy:web"]
+    assert tools.hidden("code", listed) == {"config", "settings"} and "compact" in tools.hidden("chat", listed)
+    assert [c["name"] for c in tools.commands("remote")] == ["compact", "context"] and tools.commands("chat") == []

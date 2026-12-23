@@ -126,7 +126,7 @@ class Meter:
         out = {"account": self.account, "at": self.at, "windows": {},
                "accounts_error": accounts.error if user["role"] == "owner" else None,
                "catalog": models.catalog(),
-               "models": models.usage(user["id"], self.since("five_hour"), self.since("seven_day"))}
+               "models": models.usage(user["id"], self.since("seven_day"))}
         if not self.snap:
             return out
         for w in WINDOWS:

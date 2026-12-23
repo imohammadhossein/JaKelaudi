@@ -15,7 +15,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, We
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, db, files, guard, helper, models
+from . import auth, db, files, guard, helper, models, tools
 from . import remote as ssh
 from .accounts import accounts
 from .config import DATA, USERS_FILE, WEB, WORKSPACES
@@ -271,7 +271,14 @@ def known_model(value):
 async def list_sessions(user=Depends(me)):
     rows = db.all("SELECT * FROM sessions WHERE user_id=? ORDER BY updated DESC", user["id"])
     return {"sessions": rows, "home": str(WORKSPACES / user["name"]), "code_model": db.setting("code_model"),
-            "chat_model": db.setting("chat_model"), "helper": await helper.about()}
+            "chat_model": db.setting("chat_model"), "helper": await helper.about(), "tools": tools.GROUPS,
+            "commands": {kind: tools.commands(kind) for kind in tools.GROUPS}}
+
+
+def tools_off(kind, value):
+    if not isinstance(value, list):
+        raise HTTPException(400, "tools_off must be a list.")
+    return json.dumps(tools.clean(kind, value))
 
 
 @app.post("/api/sessions")
@@ -290,16 +297,17 @@ def create_session(body: dict = Body(), user=Depends(me)):
     # A chat has no project: it runs in a folder of its own that holds nothing but Claude's notes. So does a session on
     # another server, whose project is over there.
     cwd = (str(DATA / "remote" / user["name"] / sid) if target else folder(user, body.get("cwd"))) if kind == "code" else str(DATA / "chats" / user["name"])
-    db.run("INSERT INTO sessions(id,user_id,kind,title,cwd,model,mode,created,updated,remote) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    off = tools_off("chat" if kind == "chat" else "remote" if target else "code", body.get("tools_off") or [])
+    db.run("INSERT INTO sessions(id,user_id,kind,title,cwd,model,mode,created,updated,remote,tools_off) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
            sid, user["id"], kind, str(body.get("title") or "")[:120], cwd,
-           known_model(body.get("model") or db.setting(kind + "_model")), mode, now, now, json.dumps(target) if target else "")
+           known_model(body.get("model") or db.setting(kind + "_model")), mode, now, now, json.dumps(target) if target else "", off)
     return db.one("SELECT * FROM sessions WHERE id=?", sid)
 
 
 @app.get("/api/sessions/{sid}")
 def get_session(s=Depends(mine)):
     live = runner.live.get(s["id"])
-    return {"session": s, "messages": db.messages(s["id"]), "commands": live.commands if live else [],
+    return {"session": s, "messages": db.messages(s["id"]), "commands": live.commands if live else tools.commands(tools.kind_of(s)),
             "connected": bool(live and live.remote and live.remote.connected())}
 
 
@@ -313,6 +321,8 @@ async def edit_session(body: dict = Body(), s=Depends(mine)):
         if "model" in body:
             # Takes effect with the next message; a running turn keeps its model.
             db.run("UPDATE sessions SET model=? WHERE id=?", known_model(body["model"]), s["id"])
+        if "tools_off" in body:  # this too
+            db.run("UPDATE sessions SET tools_off=? WHERE id=?", tools_off(tools.kind_of(s), body["tools_off"]), s["id"])
     except HTTPException:
         raise
     except Exception as e:

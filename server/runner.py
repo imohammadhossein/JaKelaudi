@@ -1,11 +1,12 @@
 """Sessions: one Claude Code process per open session, driven through the Agent SDK.
 
-A coding session works in a project folder with all of Claude Code's tools. A session on another server works there
+A coding session works in a project folder with Claude Code's tools (tools.py). A session on another server works there
 over SSH, with tools that act on that server instead (remote.py). A chat session is a conversation: it can read its
 attachments and search the web, and nothing else."""
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -16,7 +17,7 @@ from claude_agent_sdk import (
     ToolUseBlock, UserMessage,
 )
 
-from . import db, files, guard, helper, models
+from . import db, files, guard, helper, models, tools
 from . import remote as ssh
 from .config import CLAUDE_BIN, SSH_IDLE, WORKSPACES
 from .hub import hub
@@ -33,8 +34,6 @@ REVIEWED = ("Refused by the reviewer, who approves actions in the person's place
             "try the same thing another way. Go on with what is allowed, or tell the person what you could not do and why.")
 REWRITE_LIMIT = 8000  # longer messages go to Claude as they were written
 RESULT_LIMIT = 20_000
-CHAT_TOOLS = ["Read", "WebSearch", "WebFetch"]
-REMOTE_TOOLS = ["Read", "TodoWrite", "WebSearch", "WebFetch"]  # Read opens only the attachments; the work is on the other server
 REMOTE_PROMPT = """# Working on another server
 In this session you work on {target}, a server of {name}'s, reached over SSH. The project folder there is {folder}. \
 Your file and command tools act on that server: mcp__remote__Bash, mcp__remote__Read, mcp__remote__Write, \
@@ -86,7 +85,10 @@ class Live:
         self.said = ""            # what Claude last said in this turn, which explains its next action
         self.translations = {}    # turn -> translations still running
         self.translating = asyncio.Semaphore(2)
-        self.commands = []
+        self.tool_kind = tools.kind_of(session)
+        self.off = tools.off_of(session)  # tool groups switched off, as the running process has them
+        self.commands = tools.commands(self.tool_kind)
+        self.hidden = set()       # Claude Code's commands that aren't for this app
         self.stderr = []
         self.last_used = time.time()
         self.lock = asyncio.Lock()
@@ -133,7 +135,11 @@ class Live:
         self.set(status="running")
         try:
             async with self.lock:
-                model = db.one("SELECT model FROM sessions WHERE id=?", self.sid)["model"]
+                s = db.one("SELECT * FROM sessions WHERE id=?", self.sid)
+                model = s["model"]
+                if self.client and self.off != tools.off_of(s):
+                    self.off = tools.off_of(s)
+                    await self.close()  # Claude gets its tools when it starts; it goes on with the same conversation
                 if model != "auto" and models.catalog() and not models.find(model):
                     model = "auto"  # picked when older models were still offered: only the newest are used now
                     self.set(model=model)
@@ -142,6 +148,9 @@ class Live:
                 # The rewrite needs no Claude process, so it runs while the process starts.
                 _, _, text = await asyncio.gather(self.connect(), meter.begin(self.turn, self.uid), self.reword(msg))
                 self.request = text
+                if (m := re.match(r"\s*/([\w:-]+)(\s|$)", text)) and m[1] in self.hidden:
+                    self.add("notice", level="error", text=f"/{m[1]} isn't available here. Type / to see the commands that are.")
+                    return self.finish()
                 if model == "auto" and not self.stopped:
                     await self.choose(text, attached)
             if self.remote and not self.stopped:
@@ -219,18 +228,21 @@ class Live:
         self.stderr = []
         # Reading is allowed in the chat's folders without asking; anywhere else it is refused in ask().
         user = db.one("SELECT name, display FROM users WHERE id=?", self.uid) or {}
+        self.off = tools.off_of(s)
+        offered = tools.names(self.tool_kind, self.off)
         if self.kind == "chat":
             setup = dict(system_prompt=CHAT_PROMPT.format(name=user.get("display") or user.get("name") or "a person"),
-                         tools=CHAT_TOOLS, allowed_tools=["WebSearch", "WebFetch"], setting_sources=[])
+                         tools=offered, allowed_tools=[t for t in offered if t != "Read"], setting_sources=[])
         elif self.remote:
             # Nothing on this machine is part of the work: no project settings, and the working folder line is left out.
             t = self.remote.t
             append = REMOTE_PROMPT.format(target=self.remote.name, name=user.get("display") or user.get("name") or "the person",
                                           folder=t["folder"], user=t["user"])
             setup = dict(system_prompt={"type": "preset", "preset": "claude_code", "append": append, "exclude_dynamic_sections": True},
-                         tools=REMOTE_TOOLS, mcp_servers={"remote": self.remote.server}, setting_sources=[])
+                         tools=[t for t in offered if not ssh.is_remote_tool(t)], mcp_servers={"remote": self.remote.server}, setting_sources=[],
+                         disallowed_tools=[t for t in tools.names(self.tool_kind) if t not in offered])
         else:
-            setup = dict(system_prompt={"type": "preset", "preset": "claude_code"}, tools={"type": "preset", "preset": "claude_code"},
+            setup = dict(system_prompt={"type": "preset", "preset": "claude_code"}, tools=offered,
                          setting_sources=["user", "project", "local"])
         options = ClaudeAgentOptions(
             cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], model=s["used_model"], add_dirs=[files.folder(self.sid)],
@@ -248,8 +260,8 @@ class Live:
             async with ClaudeSDKClient(options) as client:
                 info = await client.get_server_info() or {}
                 models.store(info.get("models"))
-                self.commands = [{"name": c.get("name"), "description": c.get("description", "")}
-                                 for c in info.get("commands", [])]
+                self.commands = tools.commands(self.tool_kind, info.get("commands") or [])
+                self.hidden = tools.hidden(self.tool_kind, info.get("commands") or [])
                 self.emit({"t": "commands", "commands": self.commands})
                 self.client = client
                 self.ready.set_result(None)
@@ -435,13 +447,15 @@ class Live:
 
     async def check(self, tool, input_):
         """Why the safety rules refuse this call, or None. On another server its own rules apply (guard.remote_check)."""
+        if why := tools.refused(tool, self.tool_kind, self.off):
+            return why
         if not self.remote:
             return guard.check(tool, input_, self.context())
         if ssh.is_remote_tool(tool):
             return await self.remote.screen(tool[len(ssh.PREFIX):], input_)
         if tool == "Read" and guard.inside(guard.resolve(str(input_.get("file_path") or "/")), guard.resolve(files.folder(self.sid))):
             return None
-        if tool in guard.FILE_TOOLS or tool in ("Bash", "BashOutput", "KillShell", "KillBash"):
+        if tool == "Read":
             return (f"This session works on {self.remote.name}: use the mcp__remote__ tools there. Here, Read opens only "
                     "the files attached to messages.")
         return guard.check(tool, input_, self.context())

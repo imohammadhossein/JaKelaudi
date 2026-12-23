@@ -56,7 +56,8 @@ DROP TABLE IF EXISTS links;
 for _table, _column, _type in (("users", "display", "TEXT NOT NULL DEFAULT ''"), ("users", "active", "INTEGER NOT NULL DEFAULT 1"),
                                ("sessions", "used_model", "TEXT"), ("sessions", "counted", "TEXT"),
                                ("sessions", "lang", "TEXT NOT NULL DEFAULT ''"),
-                               ("sessions", "remote", "TEXT NOT NULL DEFAULT ''")):
+                               ("sessions", "remote", "TEXT NOT NULL DEFAULT ''"),
+                               ("sessions", "tools_off", "TEXT NOT NULL DEFAULT ''")):  # tool groups switched off (tools.py)
     if _column not in {r["name"] for r in con.execute(f"PRAGMA table_info({_table})")}:
         con.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_type}")
 # The helper is set on the server now (config.py), not in Settings.
