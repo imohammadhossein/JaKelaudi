@@ -101,6 +101,14 @@ def blocks_for(body):
         steps = [("Bash", {"command": "sudo reboot", "description": "Restart"}), ("Read", {"file_path": "$DATA/../users.json"}),
                  ("Bash", {"command": "rm -rf ~", "description": "Clean up"})]
         return [("tool", *steps[results])] if results < len(steps) else [("text", "Everything I tried was refused.")]
+    if "REMOTE" in prompt:  # works on another server over SSH, then tries what is refused there and here
+        steps = [("mcp__remote__Write", {"file_path": "hello.sh", "content": "#!/bin/sh\necho \"hello from $(uname -s)\"\n"}),
+                 ("mcp__remote__Bash", {"command": "sh hello.sh && pwd", "description": "Run it"}),
+                 ("mcp__remote__Read", {"file_path": "hello.sh"}),
+                 ("mcp__remote__Bash", {"command": "sudo reboot", "description": "Restart"}),
+                 ("Read", {"file_path": "/etc/hostname"}),
+                 ("mcp__remote__Read", {"file_path": "~/.ssh/id_ed25519"})]
+        return [("tool", *steps[results])] if results < len(steps) else [("text", "Done on the other server.")]
     if "SLOW" in prompt:
         return [("slow", "word " * 400)]
     if "THINK" in prompt:  # reasons first, in a summary that streams, then answers

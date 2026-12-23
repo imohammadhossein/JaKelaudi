@@ -7,11 +7,8 @@ from pathlib import Path
 
 import pytest
 
-os.environ.setdefault("JAK_DATA", tempfile.mkdtemp())
-os.environ.setdefault("JAK_WORKSPACES", tempfile.mkdtemp())
-os.environ.setdefault("JAK_FILES", tempfile.mkdtemp())
-from server import helper  # noqa: E402
-from server.helper import read_choice, read_verdict, untranslated  # noqa: E402
+from server import helper
+from server.helper import read_choice, read_verdict, untranslated
 
 KNOWN = dict.fromkeys(("haiku", "sonnet", "opus", "fable"))
 

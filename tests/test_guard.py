@@ -1,15 +1,10 @@
 """The safety rules every tool call passes. Allowed: everyday coding. Refused: anything that could harm the server,
 the app, its data, Claude's sign-in or other accounts' work."""
-import os
-import tempfile
 from pathlib import Path
 
 import pytest
 
-os.environ.setdefault("JAK_DATA", tempfile.mkdtemp())
-os.environ.setdefault("JAK_WORKSPACES", tempfile.mkdtemp())
-os.environ.setdefault("JAK_FILES", tempfile.mkdtemp())
-from server import guard  # noqa: E402
+from server import guard
 
 WS, DATA, FILES = guard.resolve(guard.WORKSPACES), guard.resolve(guard.DATA), guard.resolve(guard.FILES)
 
@@ -45,6 +40,18 @@ ALLOWED = [
     "date; uptime; df -h .", "ps aux | grep node", "bash -c 'echo hello'", "timeout 10 python3 server.py", "xargs -n1 echo < list.txt",
     "cat <<< \"hello\"", "ls ~", "cat /etc/os-release", "head -c 16 /dev/urandom | base64", "echo $((1 << 4))",
     "python3 -c 'print(2**10)' | tee result.txt", "git log --oneline | head", "false || bash build.sh",
+    "(cd src && ls); npm test", "npm run build && \\\n  npm test", "echo ';' '(' \")\" 'a && b'", "ls;\nls &\nwait", "f() { echo hi; }; f",
+    "git commit -m \"$(cat <<'EOF'\nDon't use sudo here; it's (not) needed\n\nEOF\n)\"", "echo $(( (1 + 2) * 3 )) $((1 << 4))",
+    "cat > notes.md <<'EOF'\nRun `sudo id` or $(sudo id) yourself\nEOF", "echo \"$(git log -1 --format='%s (%h)')\"", "$HOME/bin/tool --help",
+]
+
+# The same forbidden command, where only a reader that follows the shell's own rules finds it.
+HIDDEN = [
+    "ls\n\nsudo id", "ls;\nsudo id", "ls &\nsudo id", "(ls); sudo id", "(ls)\nsudo id", "f(){ sudo id; };f", "if true; then ls; fi;\nsudo id",
+    "su\\\ndo id", "s'u'do id", "$'\\x73udo' id", "$() sudo id", "$nothing sudo id", "echo \"$(sudo id)\"", "echo \"`sudo id`\"",
+    "echo $(a $(b $(sudo id)))", "sudo b $(c $(d $(e)))", "echo '<<X'\nsudo id\nX", "echo $((1<<X))\nsudo id\nX", "cat <<X\nsudo id\nX\nsudo id",
+    "cat <<X\n$(sudo id)\nX", "cat <<X |\nsudo id\nX\nbash", "cd . && bash <<X\nsudo id\nX", "cat <<X\nhi\nsudo id", "cat <<X'Y'\nXY\nsudo id\nX",
+    "``sudo id", "$x\\sudo id", "$x'sudo' id", "\"$x\"sudo id", ">( )sudo id", "s$(x)udo id", "${x:-sudo} id", "${x:-'sudo'} id", "${x:-su\\\ndo} id", "${x:-sudo id}", "ls # it's\nsudo id", "diff <(ls) <(sudo id)", "ls 2>/dev/null;(sudo id)",
 ]
 
 BLOCKED = {
@@ -82,6 +89,17 @@ def test_everyday_commands_pass(ctx):
 def test_dangerous_commands_are_refused(ctx):
     for command, why in BLOCKED.items():
         assert guard.check("Bash", {"command": command}, ctx) == why, command
+
+
+@pytest.mark.parametrize("command", HIDDEN)
+def test_hidden_commands_are_refused(ctx, command):
+    assert guard.check("Bash", {"command": command}, ctx), command
+
+
+def test_quotes_and_breaks_do_not_split_a_wipe(ctx):
+    for command in ("rm -rf ';' ~", "rm -rf \\\n ~", "rm -rf <(true) ~", "rm -rf x 2>/dev/null ~"):
+        assert guard.check("Bash", {"command": command}, ctx) == guard.WIPE, command
+    assert guard.check("Bash", {"command": "rm -rf $(true) ~"}, ctx)
 
 
 def test_private_places(ctx):

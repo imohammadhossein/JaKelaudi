@@ -1,9 +1,11 @@
 """HTTP and WebSocket routes."""
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, files, guard, helper, models
+from . import remote as ssh
 from .accounts import accounts
 from .config import DATA, USERS_FILE, WEB, WORKSPACES
 from .hub import hub
@@ -276,20 +279,28 @@ def create_session(body: dict = Body(), user=Depends(me)):
     kind = body.get("kind", "code")
     if kind not in ("code", "chat"):
         raise HTTPException(400, "Unknown kind of session.")
-    mode = "default"  # fixed for everyone: Claude asks before it acts, and the safety rules refuse what is dangerous
+    mode = "default"  # fixed for everyone: the safety rules and the reviewer decide on every action
     sid, now = str(uuid.uuid4()), time.time()
-    # A chat has no project: it runs in a folder of its own that holds nothing but Claude's notes.
-    cwd = folder(user, body.get("cwd")) if kind == "code" else str(DATA / "chats" / user["name"])
-    db.run("INSERT INTO sessions(id,user_id,kind,title,cwd,model,mode,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+    target = None
+    if kind == "code" and isinstance(body.get("remote"), dict):
+        try:
+            target = ssh.parse(str(body["remote"].get("target") or ""), str(body["remote"].get("folder") or "~"))
+        except ssh.RemoteError as e:
+            raise HTTPException(400, str(e)) from None
+    # A chat has no project: it runs in a folder of its own that holds nothing but Claude's notes. So does a session on
+    # another server, whose project is over there.
+    cwd = (str(DATA / "remote" / user["name"] / sid) if target else folder(user, body.get("cwd"))) if kind == "code" else str(DATA / "chats" / user["name"])
+    db.run("INSERT INTO sessions(id,user_id,kind,title,cwd,model,mode,created,updated,remote) VALUES(?,?,?,?,?,?,?,?,?,?)",
            sid, user["id"], kind, str(body.get("title") or "")[:120], cwd,
-           known_model(body.get("model") or db.setting(kind + "_model")), mode, now, now)
+           known_model(body.get("model") or db.setting(kind + "_model")), mode, now, now, json.dumps(target) if target else "")
     return db.one("SELECT * FROM sessions WHERE id=?", sid)
 
 
 @app.get("/api/sessions/{sid}")
 def get_session(s=Depends(mine)):
     live = runner.live.get(s["id"])
-    return {"session": s, "messages": db.messages(s["id"]), "commands": live.commands if live else []}
+    return {"session": s, "messages": db.messages(s["id"]), "commands": live.commands if live else [],
+            "connected": bool(live and live.remote and live.remote.connected())}
 
 
 @app.patch("/api/sessions/{sid}")
@@ -319,6 +330,8 @@ async def edit_session(body: dict = Body(), s=Depends(mine)):
 async def delete_session(s=Depends(mine)):
     await runner.drop(s["id"])
     files.forget_session(s["id"])
+    if s["remote"]:  # its folder here is its own and holds no work: that is on the other server
+        shutil.rmtree(s["cwd"], ignore_errors=True)
     db.run("DELETE FROM sessions WHERE id=?", s["id"])
     hub.send(s["user_id"], {"t": "deleted", "sid": s["id"]})
     return {}
@@ -339,7 +352,7 @@ async def post_message(body: dict = Body(), s=Depends(mine), user=Depends(me)):
     if not all(f and f["session_id"] is None for f in attached):
         raise HTTPException(400, "An attachment is no longer there. Remove it and add it again.")
     text = text_field(body, "text") if not attached or str(body.get("text") or "").strip() else ""
-    if s["kind"] == "code" and (why := guard.folder_problem(s["cwd"], False, home_of(user))):
+    if s["kind"] == "code" and not s["remote"] and (why := guard.folder_problem(s["cwd"], False, home_of(user))):
         raise HTTPException(403, f"This session's folder can't be used any more: {why}")
     if reason := await meter.check(user):
         raise HTTPException(429, reason)
@@ -379,6 +392,37 @@ def decide(body: dict = Body(), s=Depends(mine)):
         raise HTTPException(400, "Answers must be an object.")
     if not live or not live.decide(body.get("id"), body["decision"], answers, str(body.get("note") or "")[:5000]):
         raise HTTPException(409, "Claude is no longer waiting for this.")
+    return {}
+
+
+@app.post("/api/sessions/{sid}/ssh")
+def ssh_answer(body: dict = Body(), s=Depends(mine)):
+    """The person's answer to a card about the SSH connection: trust the server's key, or the key to sign in with."""
+    live = runner.live.get(s["id"])
+    try:
+        answered = bool(live) and live.answer(int(body.get("id") or 0), body)
+    except ssh.RemoteError as e:
+        raise HTTPException(400, str(e)) from None
+    if not answered:
+        raise HTTPException(409, "Nothing is waiting for this any more.")
+    return {}
+
+
+@app.post("/api/sessions/{sid}/ssh/sign")
+def ssh_sign(body: dict = Body(), s=Depends(mine)):
+    """A signature for the SSH login, made by the person's page with their key, or why the page couldn't make one."""
+    live = runner.live.get(s["id"])
+    answer = {"signature": str(body.get("signature") or ""), "error": str(body.get("error") or "")[:500]}
+    if not (live and live.remote and live.remote.signed(str(body.get("id") or ""), answer)):
+        raise HTTPException(409, "No signature is wanted for this any more.")
+    return {}
+
+
+@app.post("/api/sessions/{sid}/ssh/close")
+async def ssh_close(s=Depends(mine)):
+    live = runner.live.get(s["id"])
+    if live and live.remote:
+        await live.remote.close()
     return {}
 
 

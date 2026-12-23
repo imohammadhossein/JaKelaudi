@@ -45,13 +45,18 @@ CREATE TABLE IF NOT EXISTS charges(
   pct REAL NOT NULL, ts REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS charges_user ON charges(user_id, win, ts);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- The SSH host keys each account has trusted, one per server and port.
+CREATE TABLE IF NOT EXISTS host_keys(
+  user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, host TEXT NOT NULL, port INTEGER NOT NULL,
+  key TEXT NOT NULL, added REAL NOT NULL, PRIMARY KEY(user_id, host, port));
 DROP TABLE IF EXISTS links;
 """)
 
 # Columns added after the first version.
 for _table, _column, _type in (("users", "display", "TEXT NOT NULL DEFAULT ''"), ("users", "active", "INTEGER NOT NULL DEFAULT 1"),
                                ("sessions", "used_model", "TEXT"), ("sessions", "counted", "TEXT"),
-                               ("sessions", "lang", "TEXT NOT NULL DEFAULT ''")):
+                               ("sessions", "lang", "TEXT NOT NULL DEFAULT ''"),
+                               ("sessions", "remote", "TEXT NOT NULL DEFAULT ''")):
     if _column not in {r["name"] for r in con.execute(f"PRAGMA table_info({_table})")}:
         con.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_type}")
 # The helper is set on the server now (config.py), not in Settings.

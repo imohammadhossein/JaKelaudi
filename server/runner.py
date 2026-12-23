@@ -1,7 +1,8 @@
 """Sessions: one Claude Code process per open session, driven through the Agent SDK.
 
-A coding session works in a project folder with all of Claude Code's tools. A chat session is a conversation: it can
-read its attachments and search the web, and nothing else."""
+A coding session works in a project folder with all of Claude Code's tools. A session on another server works there
+over SSH, with tools that act on that server instead (remote.py). A chat session is a conversation: it can read its
+attachments and search the web, and nothing else."""
 import asyncio
 import json
 import logging
@@ -16,7 +17,8 @@ from claude_agent_sdk import (
 )
 
 from . import db, files, guard, helper, models
-from .config import CLAUDE_BIN, WORKSPACES
+from . import remote as ssh
+from .config import CLAUDE_BIN, SSH_IDLE, WORKSPACES
 from .hub import hub
 from .meter import meter
 
@@ -25,12 +27,23 @@ IDLE_CLOSE = 15 * 60
 MODES = ("default", "plan")  # fixed: every action is reviewed; Claude may plan on its own, which changes nothing
 # Repositories' own hooks run commands, and nobody may turn the permission checks off.
 SAFE_SETTINGS = json.dumps({"disableAllHooks": True, "permissions": {"disableBypassPermissionsMode": "disable"}})
-REFUSED = "Refused by this server's safety rules: {why} Don't try another way to do it; tell the person what was refused and why."
+REFUSED = ("Refused by this server's safety rules: {why} These rules are fixed: nobody can lift them, the person included. "
+           "Don't try another way to do it; tell the person what was refused and why.")
 REVIEWED = ("Refused by the reviewer, who approves actions in the person's place: {why} Nobody else can allow it, so don't "
             "try the same thing another way. Go on with what is allowed, or tell the person what you could not do and why.")
 REWRITE_LIMIT = 8000  # longer messages go to Claude as they were written
 RESULT_LIMIT = 20_000
 CHAT_TOOLS = ["Read", "WebSearch", "WebFetch"]
+REMOTE_TOOLS = ["Read", "TodoWrite", "WebSearch", "WebFetch"]  # Read opens only the attachments; the work is on the other server
+REMOTE_PROMPT = """# Working on another server
+In this session you work on {target}, a server of {name}'s, reached over SSH. The project folder there is {folder}. \
+Your file and command tools act on that server: mcp__remote__Bash, mcp__remote__Read, mcp__remote__Write, \
+mcp__remote__Edit, mcp__remote__Glob and mcp__remote__Grep. Use them as you would use Bash, Read, Write, Edit, Glob \
+and Grep. The built-in Read tool only opens files attached to messages; nothing else on the machine you run on is part \
+of the work. Commands run as {user} without a terminal, so use ones that don't wait for input: no password prompts, \
+editors or pagers (use flags like -y and --no-pager). Each command starts in the project folder. A reviewer checks \
+every action before it runs, and fixed safety rules refuse dangerous ones; when something is refused, don't try \
+another way to do it."""
 CHAT_PROMPT = """You are Claude, made by Anthropic, chatting with {name} through a web app called JaKelaudi. \
 This is an ordinary conversation, not a coding project: answer directly and conversationally, in the language the \
 person writes in, and use Markdown where it helps. You can search the web and fetch pages when a question needs \
@@ -77,6 +90,9 @@ class Live:
         self.stderr = []
         self.last_used = time.time()
         self.lock = asyncio.Lock()
+        self.prompts = {}         # message id -> (future, kind): the person's answer to a card about the SSH connection
+        target = json.loads(session.get("remote") or "null")
+        self.remote = ssh.Remote(self, target) if target and self.kind == "code" else None
 
     # ---- events --------------------------------------------------------------------------
 
@@ -128,11 +144,17 @@ class Live:
                 self.request = text
                 if model == "auto" and not self.stopped:
                     await self.choose(text, attached)
+            if self.remote and not self.stopped:
+                await self.remote.ensure()  # may ask the person to trust the server or to choose their key
             if self.stopped:  # stopped while still starting
                 return self.finish()
             content = await asyncio.to_thread(files.content, text, attached)
             self.asked = True
             await self.client.query(content if isinstance(content, str) else self.one(content))
+        except ssh.RemoteError as e:
+            if not self.stopped:
+                self.add("notice", level="error", text=str(e))
+            self.finish()
         except Exception as e:
             log.warning("session %s failed to start: %r", self.sid, e)
             self.add("notice", level="error", text=f"Claude did not start: {self.explain(e)}")
@@ -196,17 +218,26 @@ class Live:
         s = db.one("SELECT * FROM sessions WHERE id=?", self.sid)
         self.stderr = []
         # Reading is allowed in the chat's folders without asking; anywhere else it is refused in ask().
+        user = db.one("SELECT name, display FROM users WHERE id=?", self.uid) or {}
         if self.kind == "chat":
-            user = db.one("SELECT name, display FROM users WHERE id=?", self.uid) or {}
             setup = dict(system_prompt=CHAT_PROMPT.format(name=user.get("display") or user.get("name") or "a person"),
                          tools=CHAT_TOOLS, allowed_tools=["WebSearch", "WebFetch"], setting_sources=[])
+        elif self.remote:
+            # Nothing on this machine is part of the work: no project settings, and the working folder line is left out.
+            t = self.remote.t
+            append = REMOTE_PROMPT.format(target=self.remote.name, name=user.get("display") or user.get("name") or "the person",
+                                          folder=t["folder"], user=t["user"])
+            setup = dict(system_prompt={"type": "preset", "preset": "claude_code", "append": append, "exclude_dynamic_sections": True},
+                         tools=REMOTE_TOOLS, mcp_servers={"remote": self.remote.server}, setting_sources=[])
         else:
             setup = dict(system_prompt={"type": "preset", "preset": "claude_code"}, tools={"type": "preset", "preset": "claude_code"},
                          setting_sources=["user", "project", "local"])
         options = ClaudeAgentOptions(
             cli_path=CLAUDE_BIN, cwd=s["cwd"], resume=s["claude_id"], model=s["used_model"], add_dirs=[files.folder(self.sid)],
             permission_mode="default", settings=SAFE_SETTINGS,
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[self.screen], on_failure="block")]},
+            # A session on another server may have to connect again in the middle of a turn, and the person answers for that.
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[self.screen], on_failure="block",
+                                              timeout=2 * ssh.ASK_SECONDS + 300 if self.remote else None)]},
             # Claude's reasoning comes back as a readable summary, shown while it thinks. It costs the same either way.
             thinking={"type": "adaptive", "display": "summarized"},
             include_partial_messages=True, can_use_tool=self.ask, stderr=self.stderr.append, **setup,
@@ -402,10 +433,23 @@ class Live:
         return guard.Context(owner=u.get("role") == "owner", home=guard.resolve(WORKSPACES / u.get("name", "-")),
                              cwd=guard.resolve(s["cwd"]), files=guard.resolve(files.folder(self.sid)))
 
+    async def check(self, tool, input_):
+        """Why the safety rules refuse this call, or None. On another server its own rules apply (guard.remote_check)."""
+        if not self.remote:
+            return guard.check(tool, input_, self.context())
+        if ssh.is_remote_tool(tool):
+            return await self.remote.screen(tool[len(ssh.PREFIX):], input_)
+        if tool == "Read" and guard.inside(guard.resolve(str(input_.get("file_path") or "/")), guard.resolve(files.folder(self.sid))):
+            return None
+        if tool in guard.FILE_TOOLS or tool in ("Bash", "BashOutput", "KillShell", "KillBash"):
+            return (f"This session works on {self.remote.name}: use the mcp__remote__ tools there. Here, Read opens only "
+                    "the files attached to messages.")
+        return guard.check(tool, input_, self.context())
+
     async def screen(self, data, tool_use_id, _context):
         """Runs before every tool call, approved or not, subagents' included."""
         tool = data.get("tool_name") or ""
-        why = guard.check(tool, data.get("tool_input") or {}, self.context())
+        why = await self.check(tool, data.get("tool_input") or {})
         if not why:
             return {}
         self.blocked[data.get("tool_use_id") or tool_use_id] = why
@@ -419,7 +463,7 @@ class Live:
         if self.kind == "chat":
             # A chat may only read its own attachments; it never asks the person about tools.
             return PermissionResultDeny(message="In a chat you can only read the attached files and search the web.")
-        if why := guard.check(tool, input_, self.context()):  # the hook has refused it already; this is a second lock
+        if why := await self.check(tool, input_):  # the hook has refused it already; this is a second lock
             self.blocked[ctx.tool_use_id] = why
             return PermissionResultDeny(message=REFUSED.format(why=why))
         if tool == "ExitPlanMode":
@@ -445,8 +489,16 @@ class Live:
     async def review(self, tool, input_, ctx):
         """The reviewer allows or refuses the action; nobody waits for the person."""
         self.mark(ctx.tool_use_id, "reviewing")
-        s = db.one("SELECT cwd FROM sessions WHERE id=?", self.sid)
-        verdict = await helper.review(tool, input_, self.request, self.said, s["cwd"], self.uid, self.sid, self.turn)
+        shown = input_
+        if self.remote:
+            where = self.remote.folder
+            server = f"{self.remote.name} (working as {self.remote.t['user']}, whose home folder is {self.remote.info.get('home') or '~'})"
+            if ssh.is_remote_tool(tool):
+                # The reviewer sees full paths: "~/app/x" or "x" alone doesn't say whether it is inside the project folder.
+                shown = {**input_, **{k: self.remote.path(input_[k]) for k in ("file_path", "path") if isinstance(input_.get(k), str)}}
+        else:
+            where, server = db.one("SELECT cwd FROM sessions WHERE id=?", self.sid)["cwd"], None
+        verdict = await helper.review(tool, shown, self.request, self.said, where, self.uid, self.sid, self.turn, server)
         if ctx.tool_use_id in self.tools:
             self.patch(self.tools[ctx.tool_use_id], review=verdict, state="running" if verdict["ok"] else "refused")
         if verdict["ok"]:
@@ -480,6 +532,51 @@ class Live:
             if not future.done():
                 self.patch(mid, state="expired")
                 future.set_result(PermissionResultDeny(message="The user stopped this turn.", interrupt=True))
+        for mid, (future, _) in list(self.prompts.items()):
+            if not future.done():
+                self.patch(mid, state="expired")
+                future.set_exception(ssh.RemoteError("Stopped."))
+        if self.remote:
+            for rid in list(self.remote.signing):
+                self.remote.signed(rid, {"error": "the turn was stopped"})
+
+    # ---- the other server ------------------------------------------------------------------
+
+    async def prompt(self, kind, **data):
+        """Ask the person about the SSH connection with a card in the conversation, and wait for the answer."""
+        future = asyncio.get_running_loop().create_future()
+        msg = self.add("ssh", kind=kind, state="waiting", **data)
+        self.prompts[msg["id"]] = (future, kind)
+        self.set(status="waiting")
+        try:
+            return await asyncio.wait_for(future, ssh.ASK_SECONDS)
+        except asyncio.TimeoutError:
+            self.patch(msg["id"], state="expired")
+            raise ssh.RemoteError("No answer came in time, so the connection wasn't made. Send a message to try again.") from None
+        finally:
+            self.prompts.pop(msg["id"], None)
+            if self.turn and not self.pending and not self.prompts:
+                self.set(status="running")
+
+    def answer(self, message_id, body):
+        """The person's answer to a card: whether to trust the server's key, or which key of theirs to sign in with."""
+        entry = self.prompts.get(message_id)
+        if not entry or entry[0].done():
+            return False
+        future, kind = entry
+        if body.get("decision") == "cancel":
+            self.patch(message_id, state="cancelled")
+            future.set_exception(ssh.RemoteError("Not connected." if kind == "key" else "Not connected: the server's key wasn't trusted."))
+        elif kind == "hostkey":
+            if body.get("decision") != "trust":
+                raise ssh.RemoteError("Answer trust or cancel.")
+            self.patch(message_id, state="trusted")
+            future.set_result({"decision": "trust"})
+        else:
+            key = ssh.public_key_line(body.get("public_key"))  # raises when it can't be used
+            self.patch(message_id, state="chosen", key=key.get_fingerprint("sha256"), auto=bool(body.get("auto")))
+            future.set_result({"public_key": body["public_key"]})
+        return True
 
 
 class Runner:
@@ -502,6 +599,8 @@ class Runner:
         if live:
             await live.interrupt()
             await live.close()
+            if live.remote:
+                await live.remote.close()
             if live.turn:  # closed before Claude confirmed the stop: the turn must not stay on the meter
                 live.finish()
 
@@ -512,9 +611,12 @@ class Runner:
             for live in list(self.live.values()):
                 if live.client and not live.turn and time.time() - live.last_used > IDLE_CLOSE:
                     await live.close()
+                if live.remote and live.remote.connected() and not live.turn and time.time() - live.remote.last_used > SSH_IDLE:
+                    await live.remote.close()
 
     async def shutdown(self):
         await asyncio.gather(*(l.close() for l in self.live.values()))
+        await asyncio.gather(*(l.remote.close() for l in self.live.values() if l.remote))
 
     @staticmethod
     def recover():
@@ -524,7 +626,7 @@ class Runner:
             db.add_message(s["id"], "notice", {"level": "error", "text": "The app restarted while this was running. Send a message to continue."})
             db.run("UPDATE sessions SET status='idle' WHERE id=?", s["id"])
             for m in db.messages(s["id"]):
-                if m["type"] == "ask" and m["state"] == "waiting":
+                if m["type"] in ("ask", "ssh") and m["state"] == "waiting":
                     db.patch_message(m["id"], state="expired")
                 elif m["type"] == "tool" and m["state"] in ("running", "waiting", "reviewing"):
                     db.patch_message(m["id"], state="stopped")

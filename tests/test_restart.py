@@ -7,18 +7,18 @@ import time
 
 import httpx
 
-from tests.test_e2e import PW, ROOT, asked, client, home, idle, new, of, owner, wait, waiting  # noqa: F401
+from tests.test_e2e import PORT, PW, ROOT, asked, client, home, idle, new, of, owner, wait, waiting  # noqa: F401
 
 
 def test_restart_mid_turn(home, owner):  # noqa: F811
     sid = new(owner, cwd="restart")
     owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
     wait(owner, sid, lambda r: any(m["state"] == "reviewing" for m in of(r, "tool")))  # killed while the reviewer decides
-    pid = int(subprocess.check_output(["pgrep", "-f", f"tests.demo 8951 {home}"]).split()[0])
+    pid = int(subprocess.check_output(["pgrep", "-f", f"tests.demo {PORT} {home}"]).split()[0])
     os.kill(pid, signal.SIGKILL)
     time.sleep(1)
     env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "PYTHONPATH": str(ROOT)}
-    p = subprocess.Popen([sys.executable, "-m", "tests.demo", "8951", str(home)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([sys.executable, "-m", "tests.demo", str(PORT), str(home)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(100):
             try:

@@ -76,6 +76,10 @@ const ICONS = {
   auto: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 3.5v17",
   check: "M5 12.5l4.5 4.5L19 7.5",
   shield: "M12 3.5l7 2.6v5.4c0 4.4-2.9 8-7 9.5-4.1-1.5-7-5.1-7-9.5V6.1zM8.8 12.2l2.2 2.2 4.2-4.4",
+  download: "M12 4.5v10M7.5 10.5l4.5 4.5 4.5-4.5M5 19.5h14",
+  server: "M5.5 4.5h13a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 9V6a1.5 1.5 0 0 1 1.5-1.5zM5.5 13.5h13a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18v-3a1.5 1.5 0 0 1 1.5-1.5zM7.5 7.5h.01M7.5 16.5h.01",
+  key: "M14.5 9.5a4 4 0 1 1-3 3.9L4.5 20.5H3.5v-3l7-7a4 4 0 0 1 4-1zM16 8h.01",
+  plug: "M9 3.5v4M15 3.5v4M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0zM12 16v4.5",
 };
 function icon(name, cls) {
   const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"), path = document.createElementNS(NS, "path");
@@ -97,6 +101,9 @@ const state = {
   helper: null,        // the light models behind the rewrites, Auto, translations and the reviewer
   drafts: {}, files: {},  // per session: message box text and attachments
   flipped: new Set(),  // translated replies shown as Claude wrote them, in English
+  connected: false,    // the open session on another server has its SSH connection
+  sshKeys: new Map(),  // SSH keys opened on this page, by their public key: they sign logins to other servers
+  remoteFolder: "",    // the open session's folder on the other server, once connected
 };
 const ui = {};         // long-lived elements
 const catalog = () => state.limits?.catalog || [];
@@ -137,7 +144,7 @@ async function boot() {
 }
 
 // Where the SSH key usually is. The visitor's own system comes first and open.
-function keyPlaces() {
+function keyPlaces(hint = true) {
   const ua = navigator.userAgent, c = (t) => h("code", {}, t);
   const phone = /Android|iPhone|iPad/.test(ua) || (/Mac/.test(ua) && navigator.maxTouchPoints > 1);
   const mine = phone ? "Phone or tablet" : /Windows/.test(ua) ? "Windows" : /Mac/.test(ua) ? "macOS" : "Linux";
@@ -147,7 +154,7 @@ function keyPlaces() {
     Linux: ["Click Choose File and press Ctrl+H to show hidden folders, then open ", c(".ssh"), " in your home folder. Pick ", c("id_ed25519"), " or ", c("id_rsa"), ", not the one ending in .pub."],
     "Phone or tablet": ["Phones have no standard place for SSH keys. Choose the key file if you saved it here, or use “Sign with a command” and run it in your SSH app."],
   };
-  return h("div", { class: "places" }, h("span", { class: "hint" }, "Where is my key? It stays on this device."),
+  return h("div", { class: "places" }, hint && h("span", { class: "hint" }, "Where is my key? It stays on this device."),
     Object.keys(places).sort((a, b) => (b === mine) - (a === mine)).map((os) => h("details", { open: os === mine }, h("summary", {}, os), h("p", {}, ...places[os]))));
 }
 
@@ -254,6 +261,8 @@ function onEvent(e) {
     if (state.open?.id === e.sid) { state.open = e.session; if (e.session.status !== "running") state.thinking = null; drawHead(); drawFoot(); drawLive(); }
     return;
   }
+  if (e.t === "ssh_sign") { signLogin(e); return; }  // whichever session asks: the key may be open on this page
+  if (e.t === "message" && e.message.type === "ssh" && e.message.kind === "key" && e.message.state === "waiting") autoKey(e.sid, e.message);
   if (e.t === "deleted") {
     state.sessions = state.sessions.filter((s) => s.id !== e.sid); drawLists();
     if (state.open?.id === e.sid) location.hash = "";
@@ -261,6 +270,7 @@ function onEvent(e) {
   }
   if (state.open?.id !== e.sid) return;
   if (e.t === "commands") state.commands = e.commands;
+  if (e.t === "ssh" && "connected" in e) { state.connected = e.connected; drawHead(); }
   if (e.t === "choosing") { state.choosing = true; drawLive(); }
   if (e.t === "thinking") { state.thinking = Date.now(); state.live.thinking = ""; scheduleLive(); }
   if (e.t === "delta") { if (e.kind === "text") state.thinking = null; state.live[e.kind] += e.text; scheduleLive(); }
@@ -313,9 +323,35 @@ function buildProfile() {
     h("div", { class: "pgroup" }, h("span", { class: "hint" }, "Appearance"),
       h("div", { class: "seg", role: "group", "aria-label": "Theme" }, Object.entries(THEMES).map(([v, label]) =>
         h("button", { type: "button", class: "theme-opt", "data-v": v, "aria-pressed": String(theme() === v), onclick: () => setTheme(v) }, icon(THEME_ICONS[v]), label)))),
+    ui.install = h("div", { class: "pgroup", hidden: true }),
     h("button", { class: "btn quiet signout", onclick: signOut }, icon("out"), "Sign out"));
   ui.profile = h("div", { class: "profile" }, ui.profileBtn, ui.profileMenu);
+  drawInstall();
 }
+
+// ---- installing the page as an app -------------------------------------------------------
+// Chrome and Edge offer their own install prompt; Safari on iPhone and iPad installs from the Share menu.
+let installPrompt = null;
+const installed = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const appleMobile = () => /iPhone|iPad/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+function drawInstall() {
+  if (!ui.install) return;
+  const offer = !installed() && (installPrompt || appleMobile());
+  ui.install.hidden = !offer;
+  if (!offer) return ui.install.replaceChildren();
+  ui.install.replaceChildren(h("span", { class: "hint" }, "App"), installPrompt
+    ? h("button", { class: "btn quiet install", type: "button", onclick: install }, icon("download"), "Install JaKelaudi")
+    : h("p", { class: "hint" }, "To install it, tap Share, then “Add to Home Screen”."));
+}
+async function install() {
+  const p = installPrompt;
+  if (!p) return;
+  installPrompt = null; drawInstall(); toggleProfile(false);
+  await p.prompt();
+}
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installPrompt = e; drawInstall(); });
+addEventListener("appinstalled", () => { installPrompt = null; drawInstall(); });
+if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
 function toggleProfile(open = ui.profileMenu.hidden) {
   ui.profileMenu.hidden = !open; ui.profileBtn.setAttribute("aria-expanded", String(open));
   if (open) ui.profileMenu.querySelector("[aria-pressed=true]")?.focus();
@@ -354,7 +390,7 @@ function drawLists() {
     h("button", { class: "item", "aria-current": String(s.id === state.open?.id), onclick: () => { location.hash = s.id; ui.shell.classList.remove("open"); } },
       h("span", { class: "dot " + s.status, title: { running: "Working", waiting: "Waiting for you", idle: "Idle" }[s.status] }),
       h("span", { class: "txt" }, h("span", { class: "name", dir: "auto" }, s.title || "Untitled"),
-        h("span", { class: "sub" }, s.status === "waiting" ? "Waiting for your answer" : kindOf(s) === "chat" ? when(s.updated) : base(s.cwd)))))
+        h("span", { class: "sub" }, s.status === "waiting" ? "Waiting for your answer" : kindOf(s) === "chat" ? when(s.updated) : remoteOf(s) ? targetName(remoteOf(s)) : base(s.cwd)))))
     : [h("p", { class: "none" }, "None yet")]));
 }
 
@@ -392,6 +428,7 @@ function fresh() {
 async function route() {
   const id = location.hash.slice(1);
   state.messages = new Map(); state.live = { text: "", thinking: "" }; state.commands = []; state.choosing = false; state.thinking = null;
+  state.connected = false; state.remoteFolder = "";
   state.open = state.sessions.find((s) => s.id === id) || null;
   if (state.open) showSection(kindOf(state.open)); else state.newModel = defaultModel(state.section);
   ui.col.replaceChildren();
@@ -404,7 +441,7 @@ async function loadMessages() {
   const id = state.open.id;
   const r = await get("/sessions/" + id);
   if (state.open?.id !== id) return;
-  state.open = r.session; state.commands = r.commands;
+  state.open = r.session; state.commands = r.commands; state.connected = r.connected;
   state.messages = new Map(); ui.col.replaceChildren();
   r.messages.forEach(putMessage);
   drawHead(); drawFoot(); drawLive(); drawEmpty();
@@ -418,8 +455,11 @@ function drawHead() {
   ui.head.replaceChildren(...[
     h("button", { class: "btn quiet icon menu-btn", title: "Menu", "aria-label": "Menu", onclick: () => ui.shell.classList.add("open") }, icon("menu")),
     h("div", { class: "what" }, h("h1", { dir: "auto" }, s?.title || SECTIONS[state.section].title),
-      s?.cwd && !inChat() && h("div", { class: "path", title: s.cwd }, icon("folder"), h("span", {}, shortPath(s.cwd)))),
+      s?.cwd && !inChat() && (remoteOf(s)
+        ? h("div", { class: "path", title: `Over SSH: ${targetName(remoteOf(s))}, folder ${state.remoteFolder || remoteOf(s).folder}` }, icon("server"), h("span", {}, `${targetName(remoteOf(s))} · ${remoteOf(s).folder}`))
+        : h("div", { class: "path", title: s.cwd }, icon("folder"), h("span", {}, shortPath(s.cwd))))),
     h("div", { class: "tools" }, ...[
+      remoteOf(s) && state.connected && h("button", { class: "tag", title: "Connected over SSH. Click to disconnect; the next message connects again.", onclick: () => disconnect(s) }, icon("plug"), "Connected"),
       s?.mode === "plan" && h("span", { class: "tag", title: "Claude is planning. It changes nothing while it plans." }, "Planning"),
       s && h("button", { class: "btn quiet icon", title: "Rename", "aria-label": "Rename", onclick: async () => { const t = prompt(inChat() ? "Chat name" : "Session name", s.title); if (t?.trim()) await patch("/sessions/" + s.id, { title: t }); } }, icon("pen")),
       s && h("button", { class: "btn quiet icon danger", title: "Delete", "aria-label": "Delete", onclick: async () => {
@@ -437,12 +477,13 @@ function greeting() {
 
 function drawEmpty() {
   if (state.open || state.messages.size) return;
-  const chat = inChat();
+  const chat = inChat(), ssh = !chat && localStorage.getItem("jak-where") === "ssh";
   ui.col.replaceChildren(h("div", { class: "empty" },
     h("div", { class: "hello" }, icon("sun"), greeting()),
     h("h2", {}, chat ? "How can I help today?" : "What should Claude work on?"),
     h("p", {}, chat ? "Ask anything, or attach pictures and documents to talk about them. Claude can search the web; it doesn’t change any files."
-      : "Claude Code works in the project folder below. A reviewer checks every change and command before it runs, and anything dangerous is refused.")));
+      : ssh ? "Claude Code works on the server you name below, over SSH. Your browser signs the login with your SSH key, and a reviewer checks every change and command before it runs."
+        : "Claude Code works in the project folder below. A reviewer checks every change and command before it runs, and anything dangerous is refused.")));
 }
 
 // ---- transcript --------------------------------------------------------------------------
@@ -473,6 +514,7 @@ function view(m) {
   if (m.type === "tool") return toolView(m);
   if (m.type === "ask") return m.tool === "AskUserQuestion" ? questionView(m) : askView(m);
   if (m.type === "notice") return h("div", { class: "notice " + m.level, role: "status" }, m.text);
+  if (m.type === "ssh") return sshView(m);
   if (m.type === "model") return h("div", { class: "turn auto" }, icon("spark"), h("span", {}, `Auto chose ${m.name}` + (m.why ? ` · ${m.why}` : "")));
   if (m.type === "turn") {
     const t = m.seconds < 60 ? `${Math.round(m.seconds)}s` : `${Math.floor(m.seconds / 60)}m ${Math.round(m.seconds % 60)}s`;
@@ -503,7 +545,7 @@ function flip(m) { if (!state.flipped.delete(m.id)) state.flipped.add(m.id); put
 const ARG = ["file_path", "command", "pattern", "path", "notebook_path", "url", "query", "description", "skill"];
 const argOf = (input) => { const k = ARG.find((x) => typeof input?.[x] === "string"); return k ? local(input[k]) : ""; };
 // Paths inside the project are shown without the project folder.
-const local = (text) => { const cwd = state.open?.cwd; return cwd && text.startsWith(cwd + "/") ? text.slice(cwd.length + 1) : text; };
+const local = (text) => { const cwd = state.remoteFolder || state.open?.cwd; return cwd && text.startsWith(cwd + "/") ? text.slice(cwd.length + 1) : text; };
 
 function diff(before, after) {
   const a = before ? before.split("\n") : [], b = after ? after.split("\n") : [];
@@ -532,10 +574,12 @@ function toolView(m) {
   // Blocked: by the server's fixed safety rules. Refused: by the reviewer, who decides in the person's place.
   const blocked = m.state === "blocked" || m.state === "refused";
   const ok = m.review?.ok && h("span", { class: "reviewed", title: `The reviewer allowed this: ${m.review.why}` }, icon("shield"));
+  // Tools of a session on another server are named like Claude Code's own, after a prefix.
+  const remote = m.tool.startsWith("mcp__remote__"), name = remote ? m.tool.slice(13) : m.tool, t = remote && remoteOf(state.open);
   return h("details", { class: "tool" + (m.parent ? " child" : "") + (blocked ? " blocked" : "") },
-    h("summary", {}, h("span", { class: "dot " + (["running", "reviewing", "waiting", "blocked", "refused", "error", "done"].includes(m.state) ? m.state : "") }), h("span", { class: "label" }, m.tool), h("span", { class: "arg" }, argOf(m.input)), ok, status && h("span", { class: "st " + m.state }, status),
+    h("summary", {}, h("span", { class: "dot " + (["running", "reviewing", "waiting", "blocked", "refused", "error", "done"].includes(m.state) ? m.state : "") }), h("span", { class: "label", title: t ? `On ${targetName(t)}` : null }, name), h("span", { class: "arg" }, argOf(m.input)), ok, status && h("span", { class: "st " + m.state }, status),
       blocked && m.result && h("span", { class: "why" }, m.result)),
-    h("div", { class: "body" }, ...inputView(m.tool, m.input), m.review && h("div", { class: "hint" }, `${m.review.ok ? "Allowed" : "Refused"} by the reviewer: ${m.review.why}`),
+    h("div", { class: "body" }, ...inputView(name, m.input), m.review && h("div", { class: "hint" }, `${m.review.ok ? "Allowed" : "Refused"} by the reviewer: ${m.review.why}`),
       m.result && !blocked && h("pre", { class: "block" }, m.result)));
 }
 
@@ -587,6 +631,125 @@ function questionView(m) {
         h("label", { class: "opt" }, other, h("input", { type: "text", id: `other${i}-${m.id}`, placeholder: "Other…", oninput: () => (other.checked = true) })));
     }),
     h("div", { class: "acts" }, h("button", { class: "btn primary" }, "Answer"), h("button", { class: "btn", type: "button", onclick: () => decide(m, { decision: "deny", note: "The user skipped the question." }, el) }, "Skip")));
+  return el;
+}
+
+// ---- sessions on another server, over SSH ------------------------------------------------
+// The server makes the connection. This page signs the login with the person's SSH key, which never leaves the page.
+const remoteOf = (s) => { try { return s?.remote ? JSON.parse(s.remote) : null; } catch { return null; } };
+const targetName = (t) => `${t.user}@${t.host.includes(":") ? `[${t.host}]` : t.host}${t.port && t.port !== 22 ? ":" + t.port : ""}`;
+// The key used last for each server, by fingerprint: when it is open on this page, it signs in there at once.
+const usedKeys = () => { try { return JSON.parse(localStorage.getItem("jak-ssh-keys") || "{}"); } catch { return {}; } };
+function rememberKey(target, fp) { const k = usedKeys(); k[target] = fp; localStorage.setItem("jak-ssh-keys", JSON.stringify(k)); }
+const fpText = (k) => h("code", { class: "fp" }, `${k.fingerprint} (${k.key_type})`);
+const autoAnswered = new Set();
+
+function autoKey(sid, m) {
+  const key = [...state.sshKeys.values()].find((k) => k.fingerprint === usedKeys()[m.target]);
+  if (!key || autoAnswered.has(m.id)) return;
+  autoAnswered.add(m.id);
+  post(`/sessions/${sid}/ssh`, { id: m.id, public_key: key.line, auto: true }).catch(() => autoAnswered.delete(m.id));
+}
+
+async function signLogin(e) {
+  const key = state.sshKeys.get(e.key);
+  if (!key) return;  // another open page may hold it
+  let body;
+  try { body = { id: e.id, signature: await key.signLogin(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0)), e.alg, e.user, e.host) }; }
+  catch (x) { body = { id: e.id, error: x.message }; }
+  if (!key.keep) state.sshKeys.delete(e.key);
+  post(`/sessions/${e.sid}/ssh/sign`, body).catch(() => {});
+}
+
+async function answerSsh(m, body, el) {
+  el.querySelectorAll("button, input").forEach((b) => (b.disabled = true));
+  try { await post(`/sessions/${state.open.id}/ssh`, { id: m.id, ...body }); }
+  catch (x) { el.querySelectorAll("button, input").forEach((b) => (b.disabled = false)); throw x; }
+}
+
+async function disconnect(s) {
+  if (!confirm(`Disconnect from ${targetName(remoteOf(s))}? The next message connects again.`)) return;
+  await post(`/sessions/${s.id}/ssh/close`).catch((x) => alert(x.message));
+}
+
+function sshView(m) {
+  if (m.kind === "connected") {
+    if (m.folder) state.remoteFolder = m.folder;
+    return h("div", { class: "turn ssh-line" }, icon("server"), h("span", {}, [`Connected to ${m.target}`, m.system, m.made ? `made the folder ${m.folder}` : m.folder].filter(Boolean).join(" · ")));
+  }
+  if (m.kind === "hostkey") return hostKeyView(m);
+  if (m.kind === "key") return keyView(m);
+  return h("div");
+}
+
+// The first connection to a server, or one whose key changed: the person decides whether it is the right server.
+function hostKeyView(m) {
+  if (m.state !== "waiting") return h("div", { class: "done-line" }, ...({ trusted: [`You trusted the key of ${m.target}: `, fpText(m)],
+    cancelled: [`Not connected: the key of ${m.target} wasn’t trusted.`] }[m.state] || ["No longer waiting."]));
+  const file = `/etc/ssh/ssh_host_${(m.key_type || "ed25519").toLowerCase()}_key.pub`;
+  const err = h("p", { class: "error", role: "alert" });
+  const act = (body) => answerSsh(m, body, el).catch((x) => (err.textContent = x.message));
+  const el = h("div", { class: "ask waiting ssh", role: "group" },
+    h("h3", {}, m.old ? `The key of ${m.target} has changed` : `First connection to ${m.target}`),
+    m.old ? h("div", { class: "stack" }, h("div", {}, "Saved: ", fpText(m.old)), h("div", {}, "Now: ", fpText(m)),
+      h("p", { class: "hint" }, "This happens when the server was reinstalled or its keys were replaced, and also when someone intercepts the connection. Continue only if you know why it changed."))
+      : h("div", { class: "stack" }, h("div", {}, "Its key: ", fpText(m)),
+        h("p", { class: "hint" }, "If you can, compare it with what the server itself shows for ", h("code", {}, `ssh-keygen -lf ${file}`), ". The key is remembered and checked on every connection.")),
+    // A changed key is more often a mistake to accept than not: there, not connecting is the main button.
+    err, h("div", { class: "acts" }, ...(m.old
+      ? [h("button", { class: "btn primary", onclick: () => act({ decision: "cancel" }) }, "Don’t connect"), h("button", { class: "btn", onclick: () => act({ decision: "trust" }) }, "Trust the new key")]
+      : [h("button", { class: "btn primary", onclick: () => act({ decision: "trust" }) }, "Trust and connect"), h("button", { class: "btn", onclick: () => act({ decision: "cancel" }) }, "Cancel")])));
+  return el;
+}
+
+// Signing in: the person picks their key file here; the page opens it and signs the login, and only its public half is sent.
+function keyView(m) {
+  if (m.state !== "waiting") return h("div", { class: "done-line" }, ...({ chosen: [`Signed in to ${m.target} with your key `, h("code", { class: "fp" }, m.key || ""), m.auto ? " (open on this page)" : ""],
+    cancelled: [`Not connected to ${m.target}.`] }[m.state] || ["No longer waiting."]));
+  let parsed = null;
+  const err = h("p", { class: "error", role: "alert" });
+  const file = h("input", { type: "file", onchange: pick, "aria-label": "SSH private key" });
+  const phrase = h("input", { type: "password", autocomplete: "off", placeholder: "Key passphrase", "aria-label": "Key passphrase", hidden: true,
+    onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); connect(); } } });
+  const keep = h("input", { type: "checkbox", checked: true });
+  const go = h("button", { class: "btn primary", onclick: () => connect() }, "Connect");
+  const browserOnly = (x) => x.message.replace(/ ?Use “Sign with a command” below instead\./, " Here the key must be an Ed25519 or RSA key in the OpenSSH format.");
+  async function pick() {
+    err.textContent = ""; parsed = null; phrase.hidden = true;
+    if (!file.files[0]) return;
+    try {
+      const { readKey } = await import("./sshkey.js");
+      parsed = readKey(await file.files[0].slice(0, 100000).text());
+      phrase.hidden = !parsed.encrypted; if (parsed.encrypted) phrase.focus(); else go.focus();
+    } catch (x) { err.textContent = browserOnly(x); }
+  }
+  async function use(key) {
+    rememberKey(m.target, key.fingerprint);
+    await answerSsh(m, { public_key: key.line }, el).catch((x) => (err.textContent = x.message));
+  }
+  async function connect() {
+    err.textContent = "";
+    if (!parsed) { err.textContent = "Choose your SSH private key first."; return; }
+    go.disabled = true; go.textContent = "Opening your key…";
+    try {
+      await new Promise((r) => setTimeout(r, 30));  // let the label show: opening a protected key takes a moment
+      const { openKey } = await import("./sshkey.js");
+      const key = await openKey(parsed, phrase.value);
+      key.keep = keep.checked;
+      state.sshKeys.set(key.line, key);
+      await use(key);
+    } catch (x) { err.textContent = browserOnly(x); }
+    go.disabled = false; go.textContent = "Connect";
+  }
+  const open = [...state.sshKeys.values()];
+  const el = h("div", { class: "ask waiting ssh", role: "group" },
+    h("h3", {}, `Sign in to ${m.target}`),
+    h("p", { class: "hint" }, "Your SSH key signs the login here, in this page. The key itself isn’t sent anywhere."),
+    open.length > 0 && h("div", { class: "acts" }, open.map((k) => h("button", { class: "btn", type: "button", onclick: () => use(k) }, icon("key"), `Use the open ${k.type} key ${k.fingerprint.slice(7, 17)}…`))),
+    h("label", { class: "field" }, open.length ? "Or choose a key file" : "Your SSH private key", file),
+    h("details", { class: "where-key" }, h("summary", {}, "Where is my key?"), keyPlaces(false)),
+    phrase, h("label", { class: "check" }, keep, "Keep the key open while this page is open, so reconnecting asks nothing"),
+    err, h("div", { class: "acts" }, go, h("button", { class: "btn", onclick: () => answerSsh(m, { decision: "cancel" }, el).catch((x) => (err.textContent = x.message)) }, "Cancel")));
   return el;
 }
 
@@ -746,14 +909,34 @@ async function setModel(value) {
 function size() { ui.input.style.height = "auto"; ui.input.style.height = Math.max(ui.input.scrollHeight, 52) + "px"; }
 function fail(x) { ui.hint.className = "error"; ui.hint.textContent = x.message; setTimeout(() => { ui.hint.className = "hint"; drawFoot(); }, 8000); }
 
+// Where a new coding session works: in a project folder here, or on another server over SSH.
 function setupRow(cwd = "main") {
-  const folders = [...new Set(state.sessions.filter((s) => kindOf(s) === "code" && s.cwd).map((s) => shortPath(s.cwd)))];
+  const mode = localStorage.getItem("jak-where") === "ssh" ? "ssh" : "here";
+  const folders = [...new Set(state.sessions.filter((s) => kindOf(s) === "code" && s.cwd && !remoteOf(s)).map((s) => shortPath(s.cwd)))];
   const input = h("input", { id: "cwd", name: "cwd", value: cwd, list: "folders", spellcheck: false, autocapitalize: "none", title: `A folder in your projects folder, ${state.home}. A new name is made when the session starts.` });
-  return h("div", { class: "setup" }, h("div", { class: "pick" }, icon("folder"), h("label", { for: "cwd" }, "Project"), input,
-    h("button", { class: "btn quiet", type: "button", onclick: () => browse(input) }, "Browse")),
-    h("datalist", { id: "folders" }, folders.map((f) => h("option", { value: f }))));
+  const here = h("div", { class: "pick" }, icon("folder"), h("label", { for: "cwd" }, "Project"), input,
+    h("button", { class: "btn quiet", type: "button", onclick: () => browse(input) }, "Browse"));
+  const last = (() => { try { return JSON.parse(localStorage.getItem("jak-remote") || "{}"); } catch { return {}; } })();
+  const server = h("input", { id: "ssh-target", name: "target", value: last.target || "", placeholder: "user@host", list: "ssh-targets", spellcheck: false, autocapitalize: "none", autocomplete: "off", title: "The server, as user@host, or user@host:port for another port" });
+  const dir = h("input", { id: "ssh-folder", name: "folder", value: last.folder || "~", spellcheck: false, autocapitalize: "none", autocomplete: "off", title: "The project folder on that server: a full path, or ~/name for one in the home folder. It is made if it isn’t there." });
+  const there = h("div", { class: "picks" }, h("div", { class: "pick" }, icon("server"), h("label", { for: "ssh-target" }, "Server"), server),
+    h("div", { class: "pick" }, icon("folder"), h("label", { for: "ssh-folder" }, "Folder"), dir));
+  const targets = [...new Set(state.sessions.map(remoteOf).filter(Boolean).map(targetName))];
+  const row = h("div", { class: "setup", "data-where": mode },
+    h("div", { class: "seg where", role: "group", "aria-label": "Where Claude works" }, [["here", "home", "This server"], ["ssh", "server", "Another server"]].map(([v, ic, label]) =>
+      h("button", { type: "button", "data-v": v, "aria-pressed": String(v === mode), title: v === "ssh" ? "Work on another server of yours, over SSH" : "Work in a project folder on this server", onclick: () => where(v) }, icon(ic), label))),
+    here, there, h("datalist", { id: "folders" }, folders.map((f) => h("option", { value: f }))), h("datalist", { id: "ssh-targets" }, targets.map((t) => h("option", { value: t }))));
+  function where(v) {
+    localStorage.setItem("jak-where", v); row.dataset.where = v; here.hidden = v === "ssh"; there.hidden = v !== "ssh";
+    row.querySelectorAll(".where button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === v)));
+    drawEmpty(); (v === "ssh" ? server : input).focus();
+  }
+  here.hidden = mode === "ssh"; there.hidden = mode !== "ssh";
+  return row;
 }
-const readSetup = (el) => ({ cwd: el.querySelector("[name=cwd]").value });
+const readSetup = (el) => (el.dataset.where === "ssh"
+  ? { remote: { target: el.querySelector("[name=target]").value.trim(), folder: el.querySelector("[name=folder]").value.trim() || "~" } }
+  : { cwd: el.querySelector("[name=cwd]").value });
 
 // Pick a folder inside the person's own projects folder, or make a new one there.
 async function browse(input) {
@@ -818,7 +1001,9 @@ async function send() {
     let s = state.open;
     if (!s) {
       const kind = state.section;
-      s = await post("/sessions", { kind, model: state.newModel, ...(kind === "code" ? readSetup(ui.setup) : {}) });
+      const setup = kind === "code" ? readSetup(ui.setup) : {};
+      s = await post("/sessions", { kind, model: state.newModel, ...setup });
+      if (setup.remote) localStorage.setItem("jak-remote", JSON.stringify(setup.remote));
       // The message moves to the new session's box until it is accepted.
       for (const part of ["drafts", "files"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
       await openNew(s);
