@@ -5,4 +5,4 @@ pillow==13.0.0
 # Sessions on other servers: the SSH connection, signed by the person's browser.
 asyncssh==2.25.0
 # Brings its own Claude Code. The limits use a request marked experimental, so run the tests after changing this.
-claude-agent-sdk==0.2.198
+claude-agent-sdk==0.2.204

@@ -44,7 +44,6 @@ function md(text) {
 const base = (p) => (p || "").replace(/\/+$/, "").split("/").pop();
 const share = (n) => (n > 0 && n < 0.05 ? "<0.1%" : num(n) + "%");
 const bytes = (n) => (n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : `${(n / 1e6).toFixed(1)} MB`);
-const usd = (n) => "$" + (n && n < 0.1 ? String(+n.toPrecision(2)) : n % 1 ? n.toFixed(2) : n);
 const num = (n) => n.toFixed(1).replace(/\.0$/, "");
 function when(ts) {
   const d = new Date(ts * 1000), time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -77,6 +76,7 @@ const ICONS = {
   check: "M5 12.5l4.5 4.5L19 7.5",
   shield: "M12 3.5l7 2.6v5.4c0 4.4-2.9 8-7 9.5-4.1-1.5-7-5.1-7-9.5V6.1zM8.8 12.2l2.2 2.2 4.2-4.4",
   download: "M12 4.5v10M7.5 10.5l4.5 4.5 4.5-4.5M5 19.5h14",
+  tools: "M4.5 7.5h8M17 7.5h2.5M4.5 16.5h2.5M11.5 16.5h8M14.75 5.25a2.25 2.25 0 1 1 0 4.5 2.25 2.25 0 0 1 0-4.5zM9.25 14.25a2.25 2.25 0 1 1 0 4.5 2.25 2.25 0 0 1 0-4.5z",
   server: "M5.5 4.5h13a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 9V6a1.5 1.5 0 0 1 1.5-1.5zM5.5 13.5h13a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18v-3a1.5 1.5 0 0 1 1.5-1.5zM7.5 7.5h.01M7.5 16.5h.01",
   key: "M14.5 9.5a4 4 0 1 1-3 3.9L4.5 20.5H3.5v-3l7-7a4 4 0 0 1 4-1zM16 8h.01",
   plug: "M9 3.5v4M15 3.5v4M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0zM12 16v4.5",
@@ -98,6 +98,9 @@ const state = {
   newModel: "auto",    // the model a not-yet-created session will use
   messages: new Map(), live: { text: "", thinking: "" }, commands: [],
   thinking: null,      // when Claude started the reasoning it is streaming now
+  thoughts: null,      // the panel that gathers this turn's reasoning (thoughtPanel)
+  tools: {}, basics: {},  // per kind of session: the groups of tools, and the commands to show before Claude runs
+  newOff: [],          // groups of tools switched off for a not-yet-created session
   helper: null,        // the light models behind the rewrites, Auto, translations and the reviewer
   drafts: {}, files: {},  // per session: message box text and attachments
   flipped: new Set(),  // translated replies shown as Claude wrote them, in English
@@ -258,7 +261,7 @@ function onEvent(e) {
     const i = state.sessions.findIndex((s) => s.id === e.sid);
     if (i < 0) state.sessions.unshift(e.session); else state.sessions[i] = e.session;
     drawLists();
-    if (state.open?.id === e.sid) { state.open = e.session; if (e.session.status !== "running") state.thinking = null; drawHead(); drawFoot(); drawLive(); }
+    if (state.open?.id === e.sid) { state.open = e.session; if (e.session.status !== "running") state.thinking = null; drawHead(); drawFoot(); drawTools(); drawLive(); }
     return;
   }
   if (e.t === "ssh_sign") { signLogin(e); return; }  // whichever session asks: the key may be open on this page
@@ -272,7 +275,7 @@ function onEvent(e) {
   if (e.t === "commands") state.commands = e.commands;
   if (e.t === "ssh" && "connected" in e) { state.connected = e.connected; drawHead(); }
   if (e.t === "choosing") { state.choosing = true; drawLive(); }
-  if (e.t === "thinking") { state.thinking = Date.now(); state.live.thinking = ""; scheduleLive(); }
+  if (e.t === "thinking") { state.thinking = Date.now(); state.live.thinking = ""; keepBottom(() => thoughtPanel()); scheduleLive(); }
   if (e.t === "delta") { if (e.kind === "text") state.thinking = null; state.live[e.kind] += e.text; scheduleLive(); }
   if (e.t === "message") {
     const fresh = !state.messages.has(e.message.id);  // not an update to one shown already
@@ -362,7 +365,7 @@ addEventListener("keydown", (e) => { if (e.key === "Escape" && ui.profileMenu &&
 
 async function loadSessions() {
   const r = await get("/sessions");
-  state.sessions = r.sessions; state.home = r.home; state.codeModel = r.code_model; state.chatModel = r.chat_model; state.helper = r.helper;
+  state.sessions = r.sessions; state.home = r.home; state.codeModel = r.code_model; state.chatModel = r.chat_model; state.helper = r.helper; state.tools = r.tools; state.basics = r.commands;
   if (!state.open) state.newModel = defaultModel(state.section);
   drawLists();
 }
@@ -427,7 +430,7 @@ function fresh() {
 
 async function route() {
   const id = location.hash.slice(1);
-  state.messages = new Map(); state.live = { text: "", thinking: "" }; state.commands = []; state.choosing = false; state.thinking = null;
+  state.messages = new Map(); state.live = { text: "", thinking: "" }; state.commands = []; state.choosing = false; state.thinking = null; state.thoughts = null;
   state.connected = false; state.remoteFolder = "";
   state.open = state.sessions.find((s) => s.id === id) || null;
   if (state.open) showSection(kindOf(state.open)); else state.newModel = defaultModel(state.section);
@@ -442,7 +445,7 @@ async function loadMessages() {
   const r = await get("/sessions/" + id);
   if (state.open?.id !== id) return;
   state.open = r.session; state.commands = r.commands; state.connected = r.connected;
-  state.messages = new Map(); ui.col.replaceChildren();
+  state.messages = new Map(); state.thoughts = null; ui.col.replaceChildren();
   r.messages.forEach(putMessage);
   drawHead(); drawFoot(); drawLive(); drawEmpty();
 }
@@ -494,7 +497,9 @@ function keepBottom(fn) {
 }
 
 function putMessage(m, arriving = false) {
-  if (!state.messages.size) ui.col.replaceChildren();
+  if (!state.messages.size && !state.thoughts) ui.col.replaceChildren();
+  if (m.type === "thinking") return putThought(m);
+  if (m.type === "turn" || (m.type === "user" && !m.queued && !state.messages.has(m.id))) endThoughts();
   const old = state.messages.get(m.id)?.el;
   const el = view(m);
   if (arriving && !old) el.classList.add("enter");  // only what just arrived fades in, not updates or a reload
@@ -510,7 +515,6 @@ function view(m) {
       m.queued && h("span", { class: "note" }, "Queued until Claude finishes"), m.unsent && h("span", { class: "note" }, "Not sent"));
   }
   if (m.type === "text") return replyView(m);
-  if (m.type === "thinking") return thoughtView(m);
   if (m.type === "tool") return toolView(m);
   if (m.type === "ask") return m.tool === "AskUserQuestion" ? questionView(m) : askView(m);
   if (m.type === "notice") return h("div", { class: "notice " + m.level, role: "status" }, m.text);
@@ -524,12 +528,58 @@ function view(m) {
   return h("div");
 }
 
-// Claude's reasoning, folded away once it is done: how long it took, and the text a click away.
 const seconds = (n) => (n < 60 ? `${Math.max(1, Math.round(n))}s` : `${Math.floor(n / 60)}m ${Math.round(n % 60)}s`);
-function thoughtView(m) {
-  const label = m.seconds != null ? `Thought for ${seconds(m.seconds)}` : "Thoughts";
-  if (!m.text) return h("div", { class: "think" }, h("span", { class: "think-line" }, icon("spark"), label));
-  return h("details", { class: "think" }, h("summary", {}, icon("spark"), label, icon("chev", "chev")), h("div", { class: "think-body", dir: "auto" }, md(m.text)));
+
+// Claude's reasoning, gathered in one panel per turn: open and scrolling along while Claude works, folded to one line
+// once the turn is done.
+function thoughtPanel() {
+  if (state.thoughts) return state.thoughts;
+  if (!state.messages.size) ui.col.replaceChildren();
+  const p = { seconds: 0, count: 0, touched: false, label: h("span", {}), live: h("div", { class: "thought", hidden: true }) };
+  p.body = h("div", { class: "think-body", dir: "auto", tabIndex: 0, role: "region", "aria-label": "Claude’s thinking" }, p.live);
+  p.el = h("details", { class: "think" }, h("summary", { onclick: () => (p.touched = true) }, icon("spark"), p.label, icon("chev", "chev")), p.body);
+  ui.col.append(p.el);
+  return (state.thoughts = p);
+}
+
+function putThought(m) {
+  if (state.messages.has(m.id)) return;
+  const p = thoughtPanel();
+  p.count++; p.seconds += m.seconds || 0;
+  if (m.text) p.live.before(h("div", { class: "thought" }, md(m.text)));
+  state.messages.set(m.id, { m, el: p.el });
+  drawThoughts("");
+}
+
+function drawThoughts(live) {
+  const p = state.thoughts;
+  if (!p) return;
+  const end = p.body.scrollHeight - p.body.scrollTop - p.body.clientHeight < 40;  // reading further up isn't interrupted
+  p.live.hidden = !live.trim();
+  p.live.replaceChildren(...(live.trim() ? [md(live)] : []));
+  p.el.classList.toggle("bare", p.body.children.length === 1 && p.live.hidden);  // it thought, but there is no text
+  if (!p.touched) p.el.open = state.open?.status === "running" && !p.el.classList.contains("bare");
+  thoughtLabel();
+  if (end) p.body.scrollTop = p.body.scrollHeight;
+}
+
+function thoughtLabel() {
+  const p = state.thoughts, now = state.thinking;
+  if (!p) return;
+  const spent = p.seconds + (now ? (Date.now() - now) / 1000 : 0);
+  p.label.className = now ? "shimmer" : "";
+  p.label.textContent = now ? `Thinking · ${seconds(spent)}` : (p.seconds ? `Thought for ${seconds(spent)}` : "Thoughts") + (p.count > 1 ? ` · ${p.count} steps` : "");
+}
+setInterval(() => { if (state.thinking) thoughtLabel(); }, 1000);
+
+function endThoughts() {
+  const p = state.thoughts;
+  if (!p) return;
+  state.thinking = null;
+  drawThoughts("");
+  if (!p.touched) p.el.open = false;
+  if (!p.count) p.el.remove();  // stopped before a thought was finished
+  state.thoughts = null;
 }
 
 // A reply is shown in the language the person writes, once translated; the English is a click away.
@@ -758,20 +808,10 @@ const scheduleLive = () => { frame ??= requestAnimationFrame(() => { frame = nul
 function drawLive() {
   const { text, thinking } = state.live, out = [], running = state.open?.status === "running";
   if (text) { const el = md(text); (el.lastElementChild || el).classList.add("live"); out.push(el); }
-  else if (running && state.thinking) out.push(thinkingView(thinking));
   else if (running) out.push(h("div", { class: "working" }, h("span", { class: "dot running" }), state.choosing ? "Choosing a model…" : "Working…"));
   ui.live.replaceChildren(...out);
-  const body = ui.live.querySelector(".think-body");
-  if (body) { body.scrollTop = body.scrollHeight; body.classList.toggle("clipped", body.scrollHeight > body.clientHeight + 1); }  // the newest lines stay in view
+  drawThoughts(running ? thinking : "");
 }
-// While Claude thinks: for how long, and its reasoning as it comes.
-function thinkingView(text) {
-  ui.thinkSecs = h("span", { class: "secs" }, `${Math.floor((Date.now() - state.thinking) / 1000)}s`);
-  return h("div", { class: "think thinking", role: "status" }, h("div", { class: "think-line" }, icon("spark"), h("span", { class: "shimmer" }, "Thinking"), ui.thinkSecs),
-    text.trim() && h("div", { class: "think-body", dir: "auto" }, md(text)));
-}
-setInterval(() => { if (state.thinking && ui.thinkSecs?.isConnected) ui.thinkSecs.textContent = `${Math.floor((Date.now() - state.thinking) / 1000)}s`; }, 1000);
-
 // ---- composer ----------------------------------------------------------------------------
 const footKey = () => state.open?.id || "new-" + state.section;
 function drawFoot(rebuild) {
@@ -785,14 +825,16 @@ function drawFoot(rebuild) {
     ui.stop = h("button", { class: "btn stop", title: "Stop Claude", "aria-label": "Stop", onclick: () => post(`/sessions/${state.open.id}/stop`).catch((x) => fail(x)) }, icon("stop", "solid"));
     ui.send = h("button", { class: "btn primary send", title: "Send", "aria-label": "Send", onclick: send }, icon("up"));
     const chooser = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { addFiles(chooser.files); chooser.value = ""; } });
-    ui.model = h("button", { class: "btn quiet model-btn", title: "Model", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleModels });
+    ui.model = h("button", { class: "btn quiet model-btn", title: "Model", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => togglePanel(ui.models) });
     ui.models = h("div", { class: "cmds models", role: "menu", hidden: true });
+    ui.toolsBtn = h("button", { class: "btn quiet tools-btn", type: "button", title: "What Claude can use, and quick commands", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => togglePanel(ui.toolbox) });
+    ui.toolbox = h("div", { class: "cmds models toolbox", role: "menu", hidden: true });
     ui.cmds = h("div", { class: "cmds", role: "listbox", hidden: true });
     ui.files = h("div", { class: "files" });
     ui.setup = !state.open && !inChat() && setupRow();
-    ui.foot.replaceChildren(...[ui.setup, h("div", { class: "box" }, ui.cmds, ui.models, ui.files, ui.input,
-      h("div", { class: "acts" }, h("button", { class: "btn quiet icon", title: "Attach images or documents. You can also paste or drop them here.", "aria-label": "Attach files", onclick: () => chooser.click() }, icon("clip")), chooser, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
-    size(); drawModel(); drawFiles();
+    ui.foot.replaceChildren(...[ui.setup, h("div", { class: "box" }, ui.cmds, ui.models, ui.toolbox, ui.files, ui.input,
+      h("div", { class: "acts" }, h("button", { class: "btn quiet icon", title: "Attach images or documents. You can also paste or drop them here.", "aria-label": "Attach files", onclick: () => chooser.click() }, icon("clip")), chooser, ui.toolsBtn, ui.hint, ui.model, ui.stop, ui.send))].filter(Boolean));
+    size(); drawModel(); drawTools(); drawFiles();
     if (matchMedia("(min-width: 821px)").matches) ui.input.focus();
   }
   const text = ui.input.value.trim(), files = state.files[key] || [];
@@ -844,62 +886,81 @@ function drawModel() {
   if (!ui.models.hidden) drawModels();
 }
 
-// One row per model: what it costs and what this account used of it.
-function modelRow(m, used, checked, choose) {
-  const price = m.price ? (m.free ? "Free" : `${usd(m.price[0])} / ${usd(m.price[1])}`) : "–";
-  return h("button", { type: "button", class: "mrow", role: "menuitemradio", "aria-checked": String(checked), onclick: choose, title: used ? `${Math.round(used.tokens).toLocaleString()} tokens this week` : "Not used this week" },
-    h("span", { class: "txt" }, h("span", { class: "name" }, m.name), m.about && h("span", { class: "sub" }, m.about)), h("span", {}, price), ...m.cells(used));
-}
-const ownCells = (u) => [h("span", {}, own("five_hour", u?.five_hour)), h("span", {}, own("seven_day", u?.seven_day))];
-
 function drawModels() {
-  const s = state.open, value = s ? s.model : state.newModel, used = state.limits?.models || {};
-  const row = (m) => modelRow({ ...m, cells: ownCells }, used[m.id], m.value === value, () => setModel(m.value));
-  const now = catalog();
-  ui.models.replaceChildren(
-    h("button", { type: "button", class: "auto", role: "menuitemradio", "aria-checked": String(value === "auto"), onclick: () => setModel("auto") }, h("span", { class: "name" }, "Auto"), h("span", { class: "sub" }, "A light model picks the cheapest one that fits each message")),
-    h("div", { class: "mrow mhead" }, h("span", {}, "Cheapest first"), h("span", {}, "In / out"), h("span", {}, "5-hour"), h("span", {}, "Weekly")),
-    ...(now.length ? now.map(row) : [h("p", { class: "hint" }, "The list appears once Claude has answered.")]),
-    h("p", { class: "hint" }, "In / out is the API price per million tokens. Your plan isn’t billed by it, but dearer models use your limits up faster. 5-hour and Weekly are how much of your own limits you used with each model."),
-    ...helperRow());
+  const s = state.open, value = s ? s.model : state.newModel, now = catalog();
+  const row = (v, name, about) => h("button", { type: "button", class: "mrow", role: "menuitemradio", "aria-checked": String(value === v), onclick: () => setModel(v) },
+    h("span", { class: "txt" }, h("span", { class: "name" }, name), about && h("span", { class: "sub" }, about)));
+  ui.models.replaceChildren(row("auto", "Auto", "A light model picks the one that fits each message"),
+    ...(now.length ? now.map((m) => row(m.value, m.name, m.about)) : [h("p", { class: "hint" }, "The list appears once Claude has answered.")]),
+    ...helperRows());
 }
 
-// The light model that rewrites, picks models and translates. On OpenRouter it is billed to that key, not to your limits.
+// The light models around Claude, and how often they were used this week.
 const JOBS = { "Helper": "Rewrites your messages, translates replies, picks models", "Reviewer": "Allows or refuses each action",
   "Helper and reviewer": "Rewrites, translates, picks models, reviews actions" };
-function helperRow() {
-  const jobs = state.helper;
-  if (!jobs?.length) return [];
-  const rows = jobs.map((hp) => {
-    const used = (state.limits?.models || {})[hp.id], router = hp.via === "openrouter";
-    const price = hp.price ? `${usd(hp.price[0])} / ${usd(hp.price[1])}` : "–";
-    const spent = router ? (used?.cost ? `$${used.cost.toFixed(used.cost < 0.01 ? 4 : 2)}` : "$0") : "In Haiku";
-    const tip = [hp.id, router ? "On OpenRouter, billed to its key, not your limits" : "Claude, counted in your limits", used && `${Math.round(used.tokens).toLocaleString()} tokens this week`];
-    return h("div", { class: "mrow", title: tip.filter(Boolean).join(" · ") },
-      h("span", { class: "txt" }, h("span", { class: "name" }, hp.name), h("span", { class: "sub" }, JOBS[hp.job] || hp.job)),
-      h("span", {}, price), h("span", {}, spent));
-  });
-  return [h("div", { class: "helper" }, h("div", { class: "mrow mhead" }, h("span", {}, "Helpers"), h("span", {}, "In / out"), h("span", {}, "This week")), ...rows)];
+function helperRows() {
+  const used = state.limits?.models || {};
+  if (!state.helper?.length) return [];
+  return [h("div", { class: "part" }, h("div", { class: "mhead" }, "Helpers this week"), ...state.helper.map((hp) => {
+    const n = used[hp.id]?.calls || 0;
+    return h("div", { class: "mrow" }, h("span", { class: "txt" }, h("span", { class: "name" }, hp.name), h("span", { class: "sub" }, JOBS[hp.job] || hp.job)),
+      h("span", { class: "calls" }, `${n.toLocaleString()} ${n === 1 ? "call" : "calls"}`));
+  }))];
 }
 
-function toggleModels() {
-  const open = ui.models.hidden;
-  ui.models.hidden = !open; ui.model.ariaExpanded = String(open); ui.cmds.hidden = true;
-  if (open) { drawModels(); (ui.models.querySelector("[aria-checked=true]") || ui.models.firstChild).focus(); }
+// ---- the tools Claude can use, and quick commands
+const toolKind = () => (inChat() ? "chat" : (state.open ? remoteOf(state.open) : ui.setup?.dataset?.where === "ssh") ? "remote" : "code");
+const toolsOff = () => (state.open ? JSON.parse(state.open.tools_off || "[]") : state.newOff);
+const commandList = () => (state.open ? state.commands : state.basics[toolKind()] || []);
+function drawTools() {
+  if (!ui.toolsBtn) return;
+  const groups = state.tools[toolKind()] || [], off = toolsOff().filter((id) => groups.some((g) => g.id === id));
+  ui.toolsBtn.replaceChildren(icon("tools"), h("span", { class: "word" }, "Tools"), ...(off.length ? [h("span", { class: "count" }, `${off.length} off`)] : []));
+  if (ui.toolbox.hidden) return;
+  const text = (name, about) => h("span", { class: "txt" }, h("span", { class: "name" }, name), h("span", { class: "sub" }, about));
+  const quick = commandList().filter((c) => (state.basics[toolKind()] || []).some((b) => b.name === c.name));
+  const at = ui.toolbox.contains(document.activeElement) && document.activeElement.dataset.id;
+  ui.toolbox.replaceChildren(h("div", { class: "mhead" }, "Claude can use"),
+    ...groups.map((g) => (g.fixed ? h("div", { class: "mrow" }, text(g.name, g.about), h("span", { class: "calls" }, "Always on"))
+      : h("button", { type: "button", class: "mrow", role: "menuitemcheckbox", "data-id": g.id, "aria-checked": String(!off.includes(g.id)), onclick: () => switchTool(g.id) }, text(g.name, g.about), h("span", { class: "switch" })))),
+    h("p", { class: "hint" }, [state.open && "Switches count from your next message.", !inChat() && "A reviewer still checks every change and command."].filter(Boolean).join(" ")),
+    ...(quick.length ? [h("div", { class: "part" }, h("div", { class: "mhead" }, "Quick commands"), ...quick.map((c) =>
+      h("button", { type: "button", class: "mrow", role: "menuitem", onclick: () => { closePanels(); setText(`/${c.name} `); ui.input.focus(); drawFoot(); } }, text("/" + c.name, c.description))))] : []));
+  if (at) ui.toolbox.querySelector(`[data-id="${at}"]`)?.focus();
 }
-function closeModels(back) { if (ui.models && !ui.models.hidden) { toggleModels(); if (back) ui.model.focus(); } }
-addEventListener("pointerdown", (e) => { if (!ui.models?.contains(e.target) && !ui.model?.contains(e.target)) closeModels(); });
+async function switchTool(id) {
+  const off = toolsOff(), next = off.includes(id) ? off.filter((x) => x !== id) : [...off, id];
+  try { if (state.open) state.open = await patch("/sessions/" + state.open.id, { tools_off: next }); else state.newOff = next; }
+  catch (x) { fail(x); }
+  drawTools();
+}
+
+// ---- the two menus of the message box: only one is open at a time
+const panels = () => [[ui.models, ui.model, drawModels], [ui.toolbox, ui.toolsBtn, drawTools]].filter(([p]) => p);
+function togglePanel(panel) {
+  const open = panel.hidden;
+  closePanels(); ui.cmds.hidden = true;
+  if (!open) return;
+  const [, button, draw] = panels().find(([p]) => p === panel);
+  panel.hidden = false; button.ariaExpanded = "true"; draw();
+  (panel.querySelector("[role=menuitemradio][aria-checked=true]") || panel.querySelector("button"))?.focus();
+}
+function closePanels(back) {
+  for (const [p, button] of panels()) if (!p.hidden) { p.hidden = true; button.ariaExpanded = "false"; if (back) button.focus(); }
+}
+addEventListener("pointerdown", (e) => { if (!panels().some(([p, b]) => p.contains(e.target) || b.contains(e.target))) closePanels(); });
 addEventListener("keydown", (e) => {
-  if (!ui.models || ui.models.hidden) return;
-  if (e.key === "Escape") { e.preventDefault(); closeModels(true); }
+  const panel = panels().map(([p]) => p).find((p) => !p.hidden);
+  if (!panel) return;
+  if (e.key === "Escape") { e.preventDefault(); closePanels(true); }
   if (!["ArrowDown", "ArrowUp"].includes(e.key)) return;
   e.preventDefault();
-  const all = [...ui.models.querySelectorAll("button, summary")].filter((b) => b.offsetParent), at = all.indexOf(document.activeElement);
+  const all = [...panel.querySelectorAll("button")], at = all.indexOf(document.activeElement);
   all[(at + (e.key === "ArrowDown" ? 1 : -1) + all.length) % all.length].focus();
 });
 
 async function setModel(value) {
-  closeModels(true);
+  closePanels(true);
   try { if (state.open) state.open = await patch("/sessions/" + state.open.id, { model: value }); else state.newModel = value; }
   catch (x) { fail(x); }
   drawModel();
@@ -929,7 +990,7 @@ function setupRow(cwd = "main") {
   function where(v) {
     localStorage.setItem("jak-where", v); row.dataset.where = v; here.hidden = v === "ssh"; there.hidden = v !== "ssh";
     row.querySelectorAll(".where button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === v)));
-    drawEmpty(); (v === "ssh" ? server : input).focus();
+    drawEmpty(); drawTools(); (v === "ssh" ? server : input).focus();
   }
   here.hidden = mode === "ssh"; there.hidden = mode !== "ssh";
   return row;
@@ -1002,7 +1063,8 @@ async function send() {
     if (!s) {
       const kind = state.section;
       const setup = kind === "code" ? readSetup(ui.setup) : {};
-      s = await post("/sessions", { kind, model: state.newModel, ...setup });
+      s = await post("/sessions", { kind, model: state.newModel, tools_off: state.newOff, ...setup });
+      state.newOff = [];
       if (setup.remote) localStorage.setItem("jak-remote", JSON.stringify(setup.remote));
       // The message moves to the new session's box until it is accepted.
       for (const part of ["drafts", "files"]) { if (key in state[part]) state[part][s.id] = state[part][key]; delete state[part][key]; }
@@ -1036,7 +1098,7 @@ function onKey(e) {
 
 function drawCommands() {
   const m = !inChat() && /^\/([\w:-]*)$/.exec(ui.input.value);
-  const hits = m ? state.commands.filter((c) => c.name.toLowerCase().includes(m[1].toLowerCase())).slice(0, 40) : [];
+  const hits = m ? commandList().filter((c) => c.name.toLowerCase().includes(m[1].toLowerCase())).slice(0, 40) : [];
   ui.cmds.hidden = !hits.length;
   ui.cmds.replaceChildren(...hits.map((c, i) => h("button", { role: "option", "aria-selected": String(i === 0), onclick: () => { ui.input.value = `/${c.name} `; ui.cmds.hidden = true; ui.input.focus(); } }, h("b", {}, "/" + c.name), h("span", {}, c.description))));
 }

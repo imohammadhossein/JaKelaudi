@@ -1,15 +1,14 @@
-"""Which models the connected Claude account can use, what they cost, and how much each account used of each."""
+"""Which models the connected Claude account can use, and how much each account used of each."""
 import re
 import time
-from collections import defaultdict
 
 from . import db
 
 # Only these are offered, each in its newest version: Claude Code's aliases always point at the newest one.
 FAMILIES = ("haiku", "sonnet", "opus")
-# US dollars per million tokens (input, output), from Anthropic's price list, December 2026. A Claude plan is not
-# billed by these, but they show how fast each model uses the plan up.
-PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2, 10), "claude-opus-5-5": (4, 20)}
+# US dollars per million tokens (input, output), from Anthropic's price list, December 2026. Only Auto reads them, to
+# weigh how fast each model uses the plan up; the page doesn't show them.
+PRICES = {"haiku": (0.10, 0.50), "sonnet": (2, 10), "opus": (4, 20)}
 
 
 def base_id(model):
@@ -46,9 +45,7 @@ def catalog():
         # The bare alias ("opus") is the newest version; with an API key the list may name full ids instead.
         if f and not m["older"] and (f not in newest or m["value"] == f):
             newest[f] = m
-    rows = [{**m, "price": PRICES.get(m["id"])} for m in newest.values()]
-    rows.sort(key=lambda m: sum(m["price"]) if m["price"] else FAMILIES.index(family(m)) + 1e6)
-    return rows
+    return [{**newest[f], "price": PRICES[f]} for f in FAMILIES if f in newest]
 
 
 def find(value):
@@ -88,29 +85,8 @@ def add(user_id, session_id, turn, model, source, input=0, output=0, cache_read=
            user_id, session_id, turn, model, source, input, output, cache_read, cache_write, cost or 0, time.time())
 
 
-def usage(user_id, since_5h, since_7d):
-    """Per model: share of each limit, tokens and price this week.
-
-    Claude reports one meter for all models, so a turn's share is split between its models by what they cost.
-    """
-    rows = db.all("SELECT * FROM usage WHERE user_id=? AND ts>=? ORDER BY id", user_id, min(since_5h, since_7d))
-    cost = defaultdict(float)
-    for r in rows:
-        # A cut-off call has no tokens. It is the coding model's, next to which the helper's use is tiny.
-        r["weight"] = 0 if r["source"] != "claude" else r["cost"] if r["input"] + r["output"] else 1000
-        cost[r["turn"]] += r["weight"]
-    charged = {(c["turn"], c["win"]): c["s"] for c in db.all(
-        "SELECT turn, win, SUM(pct) AS s FROM charges WHERE user_id=? AND ts>=? GROUP BY turn, win", user_id, min(since_5h, since_7d))}
-    out = {}
-    for r in rows:
-        u = out.setdefault(r["model"], {"source": r["source"], "five_hour": 0.0, "seven_day": 0.0, "tokens": 0, "cost": 0.0})
-        part = r["weight"] / cost[r["turn"]] if cost[r["turn"]] else 0
-        for win, since in (("five_hour", since_5h), ("seven_day", since_7d)):
-            if r["ts"] >= since:
-                u[win] += charged.get((r["turn"], win), 0) * part
-        if r["ts"] >= since_7d:
-            u["tokens"] += r["input"] + r["output"] + r["cache_read"] + r["cache_write"]
-            u["cost"] += r["cost"]
-    for u in out.values():
-        u.update(five_hour=round(u["five_hour"], 2), seven_day=round(u["seven_day"], 2), cost=round(u["cost"], 4))
-    return out
+def usage(user_id, since):
+    """Per model since then: how often it was used, the tokens, and what they would cost."""
+    rows = db.all("SELECT model, COUNT(*) AS calls, SUM(input+output+cache_read+cache_write) AS tokens, SUM(cost) AS cost "
+                  "FROM usage WHERE user_id=? AND ts>=? GROUP BY model", user_id, since)
+    return {r["model"]: {"calls": r["calls"], "tokens": r["tokens"], "cost": round(r["cost"], 4)} for r in rows}

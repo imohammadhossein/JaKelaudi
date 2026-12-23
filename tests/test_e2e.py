@@ -439,8 +439,8 @@ def test_models(home, owner):
     cat = owner.get("/limits").json()["catalog"]
     # Only the newest Haiku, Sonnet and Opus, cheapest first: no older versions and no other models.
     assert [m["value"] for m in cat] == ["haiku", "sonnet", "opus"] and not any(m["older"] for m in cat)
-    assert cat[0]["name"] == "Haiku 5.5" and cat[0]["about"] == "Fastest for quick answers"
-    assert all(m["price"] for m in cat)
+    assert [m["name"] for m in cat] == ["Haiku 5.5", "Sonnet 5.6", "Opus 5.6"] and cat[0]["about"] == "Fastest for quick answers"
+    haiku, sonnet, opus = (m["id"] for m in cat)
     for model in ("gpt-9", "fable", "claude-opus-4-8", "default"):
         assert owner.post("/sessions", json={"model": model}).status_code == 400, model
     start = owner.get("/limits").json()["models"]
@@ -461,17 +461,54 @@ def test_models(home, owner):
     owner.patch(f"/sessions/{sid}", json={"model": "sonnet"})
     r = turn("REMEMBER with a model I chose", 5)
     assert len(of(r, "model")) == 4 and r["session"]["used_model"] == "sonnet"
-    # Each model's use is counted once, and the shares add up to what the account used.
+    # Each model's use is counted once.
     time.sleep(2)
     v = owner.get("/limits").json()
-    used = {m: {k: u[k] - start.get(m, {}).get(k, 0) for k in ("tokens", "cost")} for m, u in v["models"].items()}
+    used = {m: {k: u[k] - start.get(m, {}).get(k, 0) for k in ("calls", "tokens", "cost")} for m, u in v["models"].items()}
     per_call = 1200 + 150
-    assert used["claude-sonnet-5-5"]["tokens"] == per_call and used["claude-opus-5-5"]["tokens"] == 3 * per_call
+    assert used[sonnet]["tokens"] == per_call and used[opus]["tokens"] == 3 * per_call
     # One turn, three choices, one asked twice, and five rewrites (without a key the helper is Claude Haiku).
-    assert used["claude-haiku-5-5"]["tokens"] == 10 * per_call
-    assert used["claude-opus-5-5"]["cost"] == pytest.approx(3 * (1200 * 4 + 150 * 20) / 1e6, rel=0.01)
-    for win in ("five_hour", "seven_day"):
-        assert sum(u[win] for u in v["models"].values()) == pytest.approx(v["windows"][win]["used"], abs=0.1)
+    assert used[haiku]["tokens"] == 10 * per_call and [used[m]["calls"] for m in (haiku, sonnet, opus)] == [10, 1, 3]
+    assert used[opus]["cost"] == pytest.approx(3 * (1200 * 4 + 150 * 20) / 1e6, rel=0.01)
+
+
+def test_tools(home, owner):
+    r = owner.get("/sessions").json()
+    assert {g["id"] for g in r["tools"]["code"]} >= {"files", "commands", "search", "agents"} and "compact" in [c["name"] for c in r["commands"]["code"]]
+    # Only groups that have a switch can be off; anything else in the list is ignored.
+    s = owner.post("/sessions", json={"cwd": "toolbox", "model": "haiku", "tools_off": ["commands", "files", "nope"]}).json()
+    sid = s["id"]
+    assert json.loads(s["tools_off"]) == ["commands"]
+    assert owner.post("/sessions", json={"cwd": "toolbox", "tools_off": "commands"}).status_code == 400
+
+    def offered():
+        return next(set(c["tools"]) for c in reversed(httpx.get(f"http://127.0.0.1:{PORT + 1}/calls").json()) if "Write" in c["tools"])
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, idle())
+    assert (home / "workspaces/boss/toolbox/hello.py").exists() and "Bash" not in offered()
+    assert [(m["tool"], m["state"]) for m in of(r, "tool")][0] == ("Write", "done") and all(m["state"] != "done" for m in of(r, "tool") if m["tool"] == "Bash")
+    # Switched on again: from the next message, in the same conversation.
+    assert json.loads(owner.patch(f"/sessions/{sid}", json={"tools_off": []}).json()["tools_off"]) == []
+    owner.post(f"/sessions/{sid}/messages", json={"text": "Create hello.py"})
+    r = wait(owner, sid, idle(2))
+    assert ("Bash", "done") in [(m["tool"], m["state"]) for m in of(r, "tool")]
+    assert {"Bash", "Glob", "Grep", "WebSearch"} <= offered()
+    # What isn't for this app is never offered.
+    assert not {"Monitor", "CronCreate", "ScheduleWakeup", "SendMessage", "ListAgents", "Workflow", "EnterWorktree"} & offered()
+    owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER?"})
+    r = wait(owner, sid, idle(3))
+    assert "see 1 " not in of(r, "text")[-1]["text"]
+    # Commands that change Claude Code's settings or its model are neither listed nor run.
+    assert "compact" in [c["name"] for c in r["commands"]] and not {"model", "config", "fast", "loop"} & {c["name"] for c in r["commands"]}
+    for n, command in enumerate(("/model claude-opus-4-8", "/config x=y", "/settings x=y"), 4):
+        owner.post(f"/sessions/{sid}/messages", json={"text": command})
+        r = wait(owner, sid, idle(n))
+        assert "isn't available here" in of(r, "notice")[-1]["text"], command
+    # Also as the first message, when Claude Code has only just started.
+    sid = new(owner, cwd="toolbox")
+    owner.post(f"/sessions/{sid}/messages", json={"text": "/model claude-opus-4-8"})
+    r = wait(owner, sid, idle())
+    assert "isn't available here" in of(r, "notice")[-1]["text"] and not of(r, "text")
 
 
 def test_helper(home, owner, member):
@@ -486,14 +523,14 @@ def test_helper(home, owner, member):
     key.write_text("sk-or-bad\n")
     assert "No auth credentials" in owner.post("/improve", json={"text": "x"}).json()["detail"]
     key.write_text("sk-or-test\n")
-    before = owner.get("/limits").json()["models"].get("tiny/model", {"tokens": 0, "cost": 0})
+    before = owner.get("/limits").json()["models"].get("tiny/model", {"calls": 0, "tokens": 0, "cost": 0})
     d = owner.post("/improve", json={"text": "یک اسکریپت سلام بساز"})
     assert d.headers["x-jak-lang"] == "Persian" and d.text.startswith("Create `hello.py`")
     assert owner.get("/sessions").json()["helper"] == [
-        {"job": "Helper", "via": "openrouter", "id": "tiny/model", "name": "Tiny Model", "price": [0.02, 0.03]},
-        {"job": "Reviewer", "via": "openrouter", "id": "dear/model", "name": "DEAR/MODEL", "price": [10.0, 50.0]}]
+        {"job": "Helper", "via": "openrouter", "id": "tiny/model", "name": "Tiny Model"},
+        {"job": "Reviewer", "via": "openrouter", "id": "dear/model", "name": "DEAR/MODEL"}]
     u = owner.get("/limits").json()["models"]["tiny/model"]
-    assert (u["source"], u["tokens"] - before["tokens"], round(u["cost"] - before["cost"], 4), u["five_hour"]) == ("openrouter", 120, 0.0012, 0)
+    assert (u["calls"] - before["calls"], u["tokens"] - before["tokens"], round(u["cost"] - before["cost"], 4)) == (1, 120, 0.0012)
     # A choice made on OpenRouter costs nothing of the Claude limits.
     sid = new(owner, model="auto")
     owner.post(f"/sessions/{sid}/messages", json={"text": "REMEMBER the small change in the readme"})

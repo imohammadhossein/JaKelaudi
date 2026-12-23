@@ -39,7 +39,7 @@ can't open (ECDSA, hardware keys, old PEM files) work through "Sign with a comma
 
 The sidebar has two tabs. **Chat** is an ordinary conversation with Claude: no project folder and no approvals. A chat
 can read its own attachments and search the web, nothing else; it can't run commands or change files. **Coding** is a
-Claude Code session in a project folder, with every tool. Both count toward the same limits.
+Claude Code session in a project folder. Both count toward the same limits.
 
 A coding session works in a folder of the person's own projects folder (`/home/claude/projects/<name>`), typed in or
 picked with **Browse**. Everyone, the owner too, sees only that folder and the folders inside it, and can make a new
@@ -55,8 +55,14 @@ nobody can switch to a mode that skips the review. Claude may still plan before 
 itself, and each step of it is reviewed. The only thing the person is asked is a question Claude has about what they
 want.
 
-While Claude thinks, a **Thinking** line counts the seconds and shows a summary of its reasoning as it streams.
-Afterwards the reasoning is kept, folded, as **Thought for 12s**.
+**Tools**, by the message box, lists what Claude can use in the session (files, commands, web search, web pages,
+subagents, skills) with a switch for each one it can work without, and a few quick commands such as `/code-review` and
+`/compact`. A switch counts from the next message. Claude Code's other tools are never offered: they schedule jobs,
+message other sessions, work outside the project folder or run commands the safety rules can't read. Its other built-in
+commands, such as `/model` and `/config`, are refused; a project's own commands work. The list is in `server/tools.py`.
+
+Claude's reasoning is gathered in one scrollable panel per turn. It is open while Claude works, and folds into a line,
+such as **Thought for 42s · 5 steps**, when the turn is done.
 
 The profile at the top right shows who is signed in and has the theme (Auto, Light, Dark; kept in that browser) and
 Sign out. Settings, for the owner, is at the bottom left and holds only the default model for new chats and new
@@ -67,12 +73,12 @@ coding sessions.
 Each session runs on a model you pick, or on **Auto**: the helper, a light model, reads each message and picks the
 cheapest model that fits. Only the newest Haiku, Sonnet and Opus are offered, through Claude Code's aliases, so a new
 version is used as soon as Claude Code knows it; older versions and other models are left out, and a session that was
-set to one moves to Auto. The list shows Anthropic's API prices and how much of your own limits you used with each
-model. The prices are in `server/models.py`; a Claude plan isn't billed by them.
+set to one moves to Auto. Claude Code comes with the `claude-agent-sdk` package, so when Anthropic releases a model,
+raise that version in `requirements.txt`, run the tests and deploy.
 
 The helper (rewrites, Auto, translations) and the reviewer run on OpenRouter when the server has a key for it, so they
-cost nothing of the Claude limits; their use is billed to that key and shown at the bottom of the model list. Without a
-key both are Claude Haiku, counted in the limits.
+cost nothing of the Claude limits; their use is billed to that key, and the model list shows how often each was called
+this week. Without a key both are Claude Haiku, counted in the limits.
 As root on the server:
 
     ./deploy/helper-key.sh             # paste the key (it is checked with OpenRouter first)
@@ -166,7 +172,8 @@ comes from the server, so updates show at once.
 - `server/guard.py`: the safety rules every tool call passes first, and which folders may be project folders.
 - `server/remote.py`: sessions on another server: the SSH connection (signed by the browser), host keys, and the
   tools that act there.
-- `server/models.py`: the list of models, their prices and each account's use of them.
+- `server/models.py`: the list of models and each account's use of them.
+- `server/tools.py`: the tools and commands a session has.
 - `server/files.py`: attachments, kept in a temporary folder and deleted later.
 - `server/meter.py`: reads the plan's 5-hour and weekly use from Claude and charges each account its part.
 - `server/auth.py`: passwords and SSH signatures (checked by `ssh-keygen -Y verify`).
@@ -182,7 +189,6 @@ out first, what is left goes down with it. When less than a fifth is left, the t
 The plan has one meter, so what it moves by is split
 equally between the turns running in this app at that moment. If Claude is used elsewhere on the same plan
 during a turn, that use is charged to the turn too, so an account can stop early but not late by that cause.
-Within a turn, the share is split between models by what their tokens cost.
 Use is checked every 30 seconds, so a running turn can go slightly over. If the limits can't be read, nothing is sent.
 
 The usage request is marked experimental by Anthropic and may change with a Claude Code update.

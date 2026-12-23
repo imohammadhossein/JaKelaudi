@@ -368,7 +368,7 @@ async def choose(text, files, current, user_id, session_id, turn, kind="code"):
     last = len(options) - 1
     levels = ["lightest" if i == 0 else "most expensive" if i == last and last > 2 else "strong" if i >= last - 1 and i > 1 or i == last else "middle"
               for i in range(len(options))]
-    listed = "\n".join(f"- {m['value']}: {level} model" + (f", ${m['price'][0]:g} in / ${m['price'][1]:g} out per million tokens" if m["price"] else "")
+    listed = "\n".join(f"- {m['value']}: {level} model, ${m['price'][0]:g} in / ${m['price'][1]:g} out per million tokens"
                        for m, level in zip(options, levels))
     prompt = (f"Models:\n{listed}\n\nIn use now: {current if current in known else 'none, this is a new session'}\n"
               f"Attachments: {', '.join(files) or 'none'}\n\n<task>\n{text[:6000]}\n</task>")
@@ -514,7 +514,7 @@ async def review(tool, data, request, said, cwd, user_id, session_id, turn, serv
 
 # ---- what the helper is --------------------------------------------------------------------
 
-_about = {"at": 0}  # names and prices on OpenRouter, from its public list
+_about = {"at": 0}  # the models' names, from OpenRouter's public list
 _reading = None
 
 
@@ -532,34 +532,25 @@ async def _read_about():
             r = await http.get(HELPER_URL + "/models")
             r.raise_for_status()
             listed = {m.get("id"): m for m in r.json()["data"]}
-        found = {}
-        for _, model in jobs():
-            m = listed.get(model) or {}
-            price = m.get("pricing") or {}
-            found[model] = {"name": m.get("name"), "price": [round(float(price[k]) * 1e6, 3) for k in ("prompt", "completion")] if price else None}
-        _about.update(at=time.time(), models=found)
-    except Exception as e:  # noqa: BLE001 - only the prices shown in the model list depend on it
-        log.info("the helper's prices could not be read: %r", e)
+        _about.update(at=time.time(), models={model: (listed.get(model) or {}).get("name") for _, model in jobs()})
+    except Exception as e:  # noqa: BLE001 - only the names shown in the model list depend on it
+        log.info("the helper's name could not be read: %r", e)
         _about.update(at=time.time() - 86400 + 600, models=_about.get("models"))  # keep what was known; again in ten minutes
 
 
 async def about():
-    """The helper's models, their names and prices, for the model list. OpenRouter's list is read at most once a day,
+    """The helper's models and their names, for the model list. OpenRouter's list is read at most once a day,
     in the background, so a slow answer never holds up the page."""
     global _reading
     if not key():
         m = models.find(FALLBACK)
         return [{"job": "Helper and reviewer", "via": "claude", "id": m["id"] if m else FALLBACK,
-                 "name": m["name"] if m else "Claude Haiku", "price": m and m.get("price")}]
+                 "name": m["name"] if m else "Claude Haiku"}]
     if time.time() - _about["at"] > 86400 and not (_reading and not _reading.done()):
         _reading = asyncio.create_task(_read_about())
     if "models" not in _about and _reading:
-        await asyncio.wait({_reading}, timeout=3)  # the first time, the prices are worth a short wait, but only once
+        await asyncio.wait({_reading}, timeout=3)  # the first time, the names are worth a short wait, but only once
         _about.setdefault("models", None)
     known = _about.get("models") or {}
-    out = []
-    for job, model in jobs():
-        m = known.get(model) or {}
-        # "Google: Gemma 4 26B A4B" is shown as "Gemma 4 26B A4B"
-        out.append({"job": job, "via": "openrouter", "id": model, "name": (m.get("name") or model).split(": ", 1)[-1].strip(), "price": m.get("price")})
-    return out
+    # "Google: Gemma 4 26B A4B" is shown as "Gemma 4 26B A4B"
+    return [{"job": job, "via": "openrouter", "id": model, "name": (known.get(model) or model).split(": ", 1)[-1].strip()} for job, model in jobs()]

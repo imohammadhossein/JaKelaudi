@@ -113,6 +113,9 @@ def blocks_for(body):
         return [("slow", "word " * 400)]
     if "THINK" in prompt:  # reasons first, in a summary that streams, then answers
         return [("thinking", THOUGHT), ("text", "Here is the answer, after thinking it through.")]
+    if "PONDER" in prompt:  # reasons before every step
+        steps = [("Glob", {"pattern": "*.py"}), ("Bash", {"command": "ls", "description": "List the files"}), ("Glob", {"pattern": "*.md"})]
+        return [("thinking", f"**Step {results + 1}**\n\n" + THOUGHT), ("tool", *steps[results]) if results < len(steps) else ("text", "Pondered.")]
     if "REMEMBER" in prompt:
         return [("text", f"I can see {sum(m['role'] == 'user' for m in messages)} user messages.")]
     code = 'import sys\n\nname = sys.argv[1] if len(sys.argv) > 1 else "world"\nprint(f"Hello, {name}!")\n'
@@ -171,7 +174,7 @@ async def messages(request: Request):
 @app.get("/calls")
 async def what_was_asked():
     """For tests: the model and the thinking settings of recent requests."""
-    return [{"model": c.get("model"), "thinking": c.get("thinking"), "tools": bool(c.get("tools"))} for c in calls[-200:]]
+    return [{"model": c.get("model"), "thinking": c.get("thinking"), "tools": [t.get("name") for t in c.get("tools") or []]} for c in calls[-200:]]
 
 
 @app.post("/v1/messages/count_tokens")
